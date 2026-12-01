@@ -283,6 +283,11 @@ impl ExtractJobManager {
             // handling for why this must not then be overwritten by a
             // live progress line's own, less reliable "of ~SIZE" figure.
             job.total_bytes = size_bytes;
+            // Resets the never-decreases guard in `run_download`'s progress
+            // handling for this fresh attempt -- otherwise a retried job
+            // would start out pinned at whatever high-water mark its
+            // earlier, failed attempt had already reached.
+            job.downloaded_bytes = 0;
             (format_selector, is_audio)
         };
 
@@ -728,6 +733,7 @@ impl Inner {
                         job.status = ExtractStatus::Downloading;
                         // See `choose_format`'s identical seeding for why.
                         job.total_bytes = size_bytes;
+                        job.downloaded_bytes = 0;
                     }
                     _ => return,
                 }
@@ -903,7 +909,20 @@ impl Inner {
                             // actually changing size.
                             let total = job.total_bytes.unwrap_or(line_total_bytes);
                             job.total_bytes = Some(total);
-                            job.downloaded_bytes = ((percent / 100.0) * total as f64).round() as u64;
+                            // A merge download (`bestvideo+bestaudio`) runs
+                            // one `[download]` progress sequence per stream,
+                            // each restarting its own percent from 0% --
+                            // without this guard the displayed amount would
+                            // fall back down when the next stream starts,
+                            // making the download look like it "runs
+                            // twice". Never decreasing is safe because each
+                            // seed point below (`choose_format`, and the
+                            // single-format fast path in `run_probe`)
+                            // already resets `downloaded_bytes` to 0 for
+                            // every fresh download attempt, including a
+                            // retried one.
+                            let candidate = ((percent / 100.0) * total as f64).round() as u64;
+                            job.downloaded_bytes = job.downloaded_bytes.max(candidate);
                         }
                     } else if !line.trim().is_empty() {
                         final_path = Some(line.trim().to_string());
@@ -1525,7 +1544,7 @@ fn main() {
             // (720p) keeps this in `AwaitingFormatChoice` instead of the
             // single-format auto-download fast path.
             r#"[{"height":480,"vcodec":"h264"},{"height":480,"vcodec":"vp9","filesize":55555},{"height":720,"vcodec":"h264","filesize":999}]"#
-        } else if url.contains("size-flicker") {
+        } else if url.contains("size-flicker") || url.contains("two-stream-test") {
             // Two heights, each with a known probed `filesize` -- used
             // together with the download-mode branch below (which emits
             // progress lines reporting a DIFFERENT, fluctuating "of ~SIZE"
@@ -1665,6 +1684,22 @@ fn main() {
         println!("[download]  50.0% of ~1.00MiB");
         println!("[download]  80.0% of ~5.00MiB");
         println!("[download] 100.0% of ~5.00MiB");
+        let final_path = dir.map(|d| d.join("video.mp4")).unwrap_or_default();
+        let _ = fs::write(&final_path, b"fake mp4 bytes");
+        println!("{}", final_path.display());
+        return;
+    }
+
+    if embedded_url.ends_with("/two-stream-test") {
+        // Mirrors a real `bestvideo+bestaudio` merge download: yt-dlp runs
+        // one `[download]` progress sequence per stream, each restarting
+        // its own percent from 0% against its own (smaller) total.
+        println!("[download]  50.0% of ~2.00MiB");
+        println!("[download] 100.0% of ~2.00MiB");
+        std::thread::sleep(Duration::from_secs(10));
+        println!("[download]  50.0% of ~1.00MiB");
+        std::thread::sleep(Duration::from_secs(1));
+        println!("[download] 100.0% of ~1.00MiB");
         let final_path = dir.map(|d| d.join("video.mp4")).unwrap_or_default();
         let _ = fs::write(&final_path, b"fake mp4 bytes");
         println!("{}", final_path.display());
@@ -2054,6 +2089,46 @@ fn main() {
         // (2_000_000) the user was already shown in the quality picker.
         // The displayed total must stay pinned to that known size, not
         // flicker to match whatever the live progress line currently says.
+        assert_eq!(info.total_bytes, Some(2_000_000));
+        assert_eq!(info.downloaded_bytes, 2_000_000);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn downloaded_bytes_never_dips_when_a_second_progress_sequence_starts() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://two-stream-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingFormatChoice).await;
+
+        manager.choose_format(&id, "480p").unwrap();
+
+        // The stub's download step mirrors a real `bestvideo+bestaudio`
+        // merge download: one `[download]` progress sequence for the video
+        // stream (0% -> 100%), then a SECOND one for the audio stream that
+        // restarts its own percent from 0% against a smaller total -- the
+        // real-world cause of a download looking like it "runs twice".
+        // Reaching 100% of the pinned total here proves the video stream's
+        // sequence was processed.
+        let after_video_stream =
+            wait_for(&manager, &id, |j| j.downloaded_bytes >= 2_000_000).await;
+        assert_eq!(after_video_stream.total_bytes, Some(2_000_000));
+        assert_eq!(after_video_stream.downloaded_bytes, 2_000_000);
+
+        // Sampled while the stub is paused between the audio stream's own
+        // first and second progress lines (it sleeps 10s, prints 50%, sleeps
+        // 1s, then prints 100%) -- the exact moment the bug would show the
+        // displayed amount fall back to half of the total.
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        let during_audio_stream = manager.list().into_iter().find(|j| j.id == id).unwrap();
+        assert_eq!(
+            during_audio_stream.downloaded_bytes, 2_000_000,
+            "downloaded_bytes dipped when the second (audio) progress sequence restarted its own percent from 0%"
+        );
+
+        let info = wait_for(&manager, &id, |j| j.status == ExtractStatus::Completed).await;
         assert_eq!(info.total_bytes, Some(2_000_000));
         assert_eq!(info.downloaded_bytes, 2_000_000);
 
