@@ -275,8 +275,14 @@ impl ExtractJobManager {
                 })?;
             let format_selector = option.format_selector.clone();
             let is_audio = option.is_audio;
+            let size_bytes = option.size_bytes;
 
             job.status = ExtractStatus::Downloading;
+            // Seeds the job's displayed size with the estimate already
+            // shown in the quality picker -- see `run_download`'s progress
+            // handling for why this must not then be overwritten by a
+            // live progress line's own, less reliable "of ~SIZE" figure.
+            job.total_bytes = size_bytes;
             (format_selector, is_audio)
         };
 
@@ -712,6 +718,7 @@ impl Inner {
         if let [only] = formats.as_slice() {
             let format_selector = only.format_selector.clone();
             let is_audio = only.is_audio;
+            let size_bytes = only.size_bytes;
             {
                 let mut jobs = self.jobs.lock().unwrap();
                 match jobs.get_mut(&id) {
@@ -719,6 +726,8 @@ impl Inner {
                         job.title = title;
                         job.formats = formats.clone();
                         job.status = ExtractStatus::Downloading;
+                        // See `choose_format`'s identical seeding for why.
+                        job.total_bytes = size_bytes;
                     }
                     _ => return,
                 }
@@ -879,11 +888,22 @@ impl Inner {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     raw_line_count += 1;
-                    if let Some((downloaded_bytes, total_bytes)) = parse_progress_line(&line) {
+                    if let Some((percent, line_total_bytes)) = parse_progress_line(&line) {
                         let mut jobs = inner_for_stdout.jobs.lock().unwrap();
                         if let Some(job) = jobs.get_mut(&id_for_stdout) {
-                            job.downloaded_bytes = downloaded_bytes;
-                            job.total_bytes = Some(total_bytes);
+                            // A format already probed with a known size
+                            // was seeded into `total_bytes` before this
+                            // download started (see `choose_format`'s
+                            // doc comment) -- kept pinned here rather than
+                            // replaced by this line's own, less reliable
+                            // "of ~SIZE" estimate, which can legitimately
+                            // differ between progress lines (e.g. video
+                            // and audio sub-streams reporting their own,
+                            // smaller totals) without the combined file
+                            // actually changing size.
+                            let total = job.total_bytes.unwrap_or(line_total_bytes);
+                            job.total_bytes = Some(total);
+                            job.downloaded_bytes = ((percent / 100.0) * total as f64).round() as u64;
                         }
                     } else if !line.trim().is_empty() {
                         final_path = Some(line.trim().to_string());
@@ -1310,10 +1330,14 @@ fn first_nonempty_stderr_line(stderr: &[u8]) -> Option<String> {
 }
 
 /// Parses a yt-dlp progress line of the form
-/// `[download]  NN.N% of ~SIZEUNIT ...` into `(downloaded_bytes,
-/// total_bytes)`. `None` if `line` isn't a progress line (e.g. it's the
-/// `--print "after_move:filepath"` line, or anything else).
-fn parse_progress_line(line: &str) -> Option<(u64, u64)> {
+/// `[download]  NN.N% of ~SIZEUNIT ...` into `(percent, total_bytes)`.
+/// `None` if `line` isn't a progress line (e.g. it's the `--print
+/// "after_move:filepath"` line, or anything else). Returns the percent
+/// rather than a derived `downloaded_bytes` because the caller may have a
+/// better-known total than this line's own "of ~SIZE" (see
+/// `run_download`'s progress handling) -- `downloaded_bytes` must then be
+/// computed against THAT total, not this line's.
+fn parse_progress_line(line: &str) -> Option<(f64, u64)> {
     let rest = line.trim().strip_prefix("[download]")?.trim_start();
 
     let percent_end = rest.find('%')?;
@@ -1324,8 +1348,7 @@ fn parse_progress_line(line: &str) -> Option<(u64, u64)> {
     let size_str = after[of_idx + 4..].split_whitespace().next()?;
     let total_bytes = parse_size(size_str.trim_start_matches('~'))?;
 
-    let downloaded_bytes = ((percent / 100.0) * total_bytes as f64).round() as u64;
-    Some((downloaded_bytes, total_bytes))
+    Some((percent, total_bytes))
 }
 
 /// Parses a human-readable size like `10.00MiB` / `512KiB` / `3GB` into
@@ -1502,6 +1525,16 @@ fn main() {
             // (720p) keeps this in `AwaitingFormatChoice` instead of the
             // single-format auto-download fast path.
             r#"[{"height":480,"vcodec":"h264"},{"height":480,"vcodec":"vp9","filesize":55555},{"height":720,"vcodec":"h264","filesize":999}]"#
+        } else if url.contains("size-flicker") {
+            // Two heights, each with a known probed `filesize` -- used
+            // together with the download-mode branch below (which emits
+            // progress lines reporting a DIFFERENT, fluctuating "of ~SIZE"
+            // than either probed value) to prove the job's displayed
+            // `total_bytes` stays pinned to the size the user was shown in
+            // the quality picker, rather than flickering to match
+            // whatever sub-stream yt-dlp's own progress output currently
+            // happens to be reporting.
+            r#"[{"height":480,"vcodec":"h264","filesize":2000000},{"height":720,"vcodec":"h264","filesize":9000000}]"#
         } else if url.contains("dedup") {
             r#"[{"height":144,"vcodec":"h264"},{"height":480,"vcodec":"h264","filesize_approx":98765000},{"height":480,"vcodec":"vp9"},{"height":720,"vcodec":"h264","filesize":123456},{"height":null,"vcodec":"none"}]"#
         } else if url.contains("no-height") {
@@ -1620,6 +1653,21 @@ fn main() {
         println!("[download]   0.0% of ~1.00MiB");
         std::thread::sleep(Duration::from_secs(10));
         println!("[download] 100.0% of ~1.00MiB");
+        return;
+    }
+
+    if embedded_url.ends_with("/size-flicker-test") {
+        // Mirrors a real yt-dlp quirk: a fragmented/HLS stream's early
+        // "~SIZE" progress estimate is a rough guess from the first few
+        // fragments, later corrected as more of the stream is observed --
+        // here deliberately a different number on each line, and neither
+        // matches either format's own probed `filesize` above.
+        println!("[download]  50.0% of ~1.00MiB");
+        println!("[download]  80.0% of ~5.00MiB");
+        println!("[download] 100.0% of ~5.00MiB");
+        let final_path = dir.map(|d| d.join("video.mp4")).unwrap_or_default();
+        let _ = fs::write(&final_path, b"fake mp4 bytes");
+        println!("{}", final_path.display());
         return;
     }
 
@@ -1986,6 +2034,28 @@ fn main() {
         assert!(download_args.contains("--load-info-json"));
         assert!(!download_args.contains("stub://job-a"));
         assert!(!download_args.contains("stub://job-b"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn download_total_bytes_stays_pinned_to_the_probed_size_despite_flickering_progress_lines() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://size-flicker-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingFormatChoice).await;
+
+        manager.choose_format(&id, "480p").unwrap();
+        let info = wait_for(&manager, &id, |j| j.status == ExtractStatus::Completed).await;
+
+        // The stub's download step emits progress lines claiming ~1MiB then
+        // ~5MiB -- neither matches the 480p format's own probed `filesize`
+        // (2_000_000) the user was already shown in the quality picker.
+        // The displayed total must stay pinned to that known size, not
+        // flicker to match whatever the live progress line currently says.
+        assert_eq!(info.total_bytes, Some(2_000_000));
+        assert_eq!(info.downloaded_bytes, 2_000_000);
 
         std::fs::remove_dir_all(&dir).ok();
     }
