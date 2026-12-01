@@ -1200,87 +1200,70 @@ invoke("get_settings")
 const autoRetryCounts = new Map();
 const AUTO_RETRY_MAX_ATTEMPTS = 3;
 
-// Three short notification chimes via the Web Audio API -- synthesized at
+// Plays a short sequence of notes via the Web Audio API -- synthesized at
 // runtime rather than shipping sound assets, so there's no licensing/
-// sourcing question for what file to bundle. Never throw: AudioContext can
-// be unavailable (and in some browsers requires a prior user gesture, which
-// every path that calls these already follows, since they only ever fire
-// off the back of a poll reacting to a download the user themselves
-// started).
+// sourcing question for what file to bundle. `notes` is an array of
+// `{ freq, offset, duration, gain }` scheduled relative to the call, each
+// with a quick exponential attack/decay envelope (never a hard on/off click).
+// Never throws: AudioContext can be unavailable (and in some browsers
+// requires a prior user gesture, which every path that calls this already
+// follows, since it only ever fires off the back of a poll reacting to a
+// transfer the user themselves started).
+function playChimeSequence(notes, type) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const now = ctx.currentTime;
+    let lastEnd = 0;
+    for (const note of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.value = note.freq;
+      const start = now + note.offset;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(note.gain, start + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + note.duration);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + note.duration + 0.02);
+      lastEnd = Math.max(lastEnd, note.offset + note.duration);
+    }
+    setTimeout(() => ctx.close().catch(() => {}), (lastEnd + 0.3) * 1000);
+  } catch (err) {
+    // No Web Audio support, or the browser blocked it -- a chime is a
+    // nice-to-have, never worth surfacing an error for.
+  }
+}
 
-// A single short, quiet tone -- deliberately less prominent than the other
-// two, since this one fires on every single item that starts transferring
-// (off by default for exactly that reason).
+// Three distinct motifs -- a listener should be able to tell which one
+// happened without looking at the screen: a single soft tick when a
+// transfer starts, a bright rising triplet on success, a dull falling pair
+// on failure. Triangle wave for start/success (brighter, a bit "plastic"),
+// plain sine for failure (duller, less attention-grabbing than the other
+// two on purpose).
 function playStartChime() {
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.value = 660;
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.06, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.14);
-    setTimeout(() => ctx.close().catch(() => {}), 400);
-  } catch (err) {
-    // No Web Audio support, or the browser blocked it -- the chime is a
-    // nice-to-have, never worth surfacing an error for.
-  }
+  playChimeSequence([{ freq: 660, offset: 0, duration: 0.09, gain: 0.07 }], "triangle");
 }
 
-// Ascending two-tone sweep for a successful finish.
 function playFinishChime() {
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const now = ctx.currentTime;
-    [880, 1108].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.value = freq;
-      const start = now + i * 0.1;
-      gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(0.12, start + 0.04);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(start);
-      osc.stop(start + 0.34);
-    });
-    setTimeout(() => ctx.close().catch(() => {}), 700);
-  } catch (err) {
-    // No Web Audio support, or the browser blocked it -- the chime is a
-    // nice-to-have, never worth surfacing an error for.
-  }
+  playChimeSequence(
+    [
+      { freq: 988, offset: 0, duration: 0.11, gain: 0.11 }, // B5
+      { freq: 1319, offset: 0.08, duration: 0.14, gain: 0.12 }, // E6
+      { freq: 1568, offset: 0.16, duration: 0.22, gain: 0.12 }, // G6
+    ],
+    "triangle",
+  );
 }
 
-// Descending two-tone sweep for a failure -- the mirror of the finish
-// chime, so the two are distinguishable without looking at the screen.
 function playFailChime() {
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const now = ctx.currentTime;
-    [660, 440].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.value = freq;
-      const start = now + i * 0.1;
-      gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(0.12, start + 0.04);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(start);
-      osc.stop(start + 0.34);
-    });
-    setTimeout(() => ctx.close().catch(() => {}), 700);
-  } catch (err) {
-    // No Web Audio support, or the browser blocked it -- the chime is a
-    // nice-to-have, never worth surfacing an error for.
-  }
+  playChimeSequence(
+    [
+      { freq: 392, offset: 0, duration: 0.14, gain: 0.1 }, // G4
+      { freq: 311, offset: 0.1, duration: 0.22, gain: 0.1 }, // Eb4
+    ],
+    "sine",
+  );
 }
 
 // Reacts to a row's status actually CHANGING since the last poll -- never
