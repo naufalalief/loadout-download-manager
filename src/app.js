@@ -924,6 +924,19 @@ function buildActionLink(els, action) {
 let lastDownloads = [];
 let lastExtractJobs = [];
 
+// Whether the very first `refreshList()` call (the app's initial load,
+// which can include items that were already Downloading/Completed/Failed
+// from a previous session) has finished. `handleStatusTransition` uses
+// this to tell "a row that's genuinely new since the app opened" apart
+// from "a row this poll is seeing for the first time only because the
+// app itself just started" -- without it, an ordinary direct download
+// (queued and already Downloading by the time its very first poll sees
+// it -- `QueueManager::add` schedules synchronously) or anything handed
+// off by the browser extension would never earn a start chime or a
+// history write on its own first sighting, since `els.lastStatus` starts
+// `undefined` exactly the same way a pre-existing row's does.
+let initialLoadDone = false;
+
 async function refreshList() {
   let downloads = lastDownloads;
   try {
@@ -986,6 +999,7 @@ async function refreshList() {
     }
   }
 
+  initialLoadDone = true;
   updateStatusBar(items);
 }
 
@@ -1150,7 +1164,14 @@ function playFailChime() {
 function handleStatusTransition(rowId, els, item) {
   const previousStatus = els.lastStatus;
   els.lastStatus = item.status;
-  const justChanged = previousStatus != null && previousStatus !== item.status;
+  // `previousStatus == null` normally means "not already
+  // Completed/Failed", so it alone would never count as a change -- but
+  // once the app's initial load has finished, `previousStatus == null`
+  // instead means "this row is genuinely new, first seen just now", and
+  // THAT counts as a real change (see `initialLoadDone`'s own doc
+  // comment).
+  const justChanged =
+    previousStatus !== item.status && (previousStatus != null || initialLoadDone);
 
   if (justChanged && item.status === "Downloading" && currentSettings.start_chime) {
     playStartChime();
