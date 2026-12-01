@@ -25,6 +25,9 @@ const addFormEl = document.getElementById("add-form");
 const addUrlEl = document.getElementById("add-url");
 const addErrorEl = document.getElementById("add-error");
 
+const theadEl = document.getElementById("thead");
+const selectAllCheckboxEl = document.getElementById("select-all-checkbox");
+
 const settingsDownloadDirEl = document.getElementById("settings-download-dir");
 const settingsBrowseDownloadDirEl = document.getElementById("settings-browse-download-dir");
 const settingsMaxConcurrentEl = document.getElementById("settings-max-concurrent");
@@ -258,6 +261,29 @@ function updateSelectionCount() {
   const countEl = document.getElementById("selection-count");
   countEl.textContent = `${selectedIds.size} selected`;
   document.getElementById("selection-remove-btn").disabled = selectedIds.size === 0;
+  updateSelectAllCheckbox();
+}
+
+// Reflects the current selection onto the thead's own checkbox: checked
+// when every removable row is selected, indeterminate when only some are,
+// unchecked (and disabled -- nothing to select) when none are removable.
+// A no-op while selection mode is off, since the checkbox stays hidden.
+function updateSelectAllCheckbox() {
+  if (!selectionMode) return;
+  const removableEls = Array.from(rowsById.values()).filter((els) => {
+    const item = els.currentItem;
+    return item != null && (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
+  });
+  if (removableEls.length === 0) {
+    selectAllCheckboxEl.checked = false;
+    selectAllCheckboxEl.indeterminate = false;
+    selectAllCheckboxEl.disabled = true;
+    return;
+  }
+  selectAllCheckboxEl.disabled = false;
+  const selectedCount = removableEls.filter((els) => selectedIds.has(els.rowId)).length;
+  selectAllCheckboxEl.checked = selectedCount === removableEls.length;
+  selectAllCheckboxEl.indeterminate = selectedCount > 0 && selectedCount < removableEls.length;
 }
 
 function setSelectionMode(on) {
@@ -267,12 +293,31 @@ function setSelectionMode(on) {
     els.row.classList.toggle("selecting", on);
     els.checkbox.checked = false;
   }
+  theadEl.classList.toggle("selecting", on);
   document.getElementById("selection-bar").classList.toggle("hidden", !on);
   document.getElementById("statusbar").classList.toggle("hidden", on);
   updateSelectionCount();
 }
 
 document.getElementById("selectmodebtn").addEventListener("click", () => setSelectionMode(!selectionMode));
+
+// Checks/unchecks every currently removable row to match the thead
+// checkbox's own new state -- mirrors `selection-remove-btn`'s own
+// terminal-status filtering, so a row that can't be removed one at a
+// time can't be mass-selected by "select all" either.
+selectAllCheckboxEl.addEventListener("change", () => {
+  const checked = selectAllCheckboxEl.checked;
+  for (const els of rowsById.values()) {
+    const item = els.currentItem;
+    const removable =
+      item != null && (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
+    if (!removable) continue;
+    els.checkbox.checked = checked;
+    if (checked) selectedIds.add(els.rowId);
+    else selectedIds.delete(els.rowId);
+  }
+  updateSelectionCount();
+});
 
 // Removes every checked item in one action. Deliberately does not call
 // the existing single-item `removeItem()` (which prompts per item) --
@@ -1109,6 +1154,7 @@ async function refreshList() {
 
   initialLoadDone = true;
   updateStatusBar(items);
+  updateSelectionCount();
 }
 
 // Status bar: "<N> item(s)", then "— <M> active, <speed>/s" while anything
