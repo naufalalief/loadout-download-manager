@@ -1207,8 +1207,15 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
         return Vec::new();
     }
 
-    let mut seen = std::collections::HashSet::new();
-    let mut entries_by_height: Vec<(u64, Option<u64>)> = Vec::new();
+    // yt-dlp often lists several variants (different codecs/bitrates) at
+    // the same height; keyed by height and folded by max rather than
+    // first-seen, so a variant missing `filesize`/`filesize_approx` never
+    // shadows another variant at that height that reports one, and two
+    // variants that both report a size surface the larger (closer to what
+    // `bestvideo[height<=N]` will actually pick) rather than whichever
+    // happened to come first in yt-dlp's list.
+    let mut sizes_by_height: std::collections::HashMap<u64, Option<u64>> =
+        std::collections::HashMap::new();
     for entry in entries {
         if entry.get("vcodec").and_then(|v| v.as_str()) == Some("none") {
             continue;
@@ -1216,14 +1223,23 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
         let Some(height) = entry.get("height").and_then(|v| v.as_u64()) else {
             continue;
         };
-        if height > 0 && seen.insert(height) {
-            let size_bytes = entry
-                .get("filesize")
-                .and_then(|v| v.as_u64())
-                .or_else(|| entry.get("filesize_approx").and_then(|v| v.as_u64()));
-            entries_by_height.push((height, size_bytes));
+        if height == 0 {
+            continue;
         }
+        let size_bytes = entry
+            .get("filesize")
+            .and_then(|v| v.as_u64())
+            .or_else(|| entry.get("filesize_approx").and_then(|v| v.as_u64()));
+        sizes_by_height
+            .entry(height)
+            .and_modify(|best| {
+                if size_bytes > *best {
+                    *best = size_bytes;
+                }
+            })
+            .or_insert(size_bytes);
     }
+    let mut entries_by_height: Vec<(u64, Option<u64>)> = sizes_by_height.into_iter().collect();
     entries_by_height.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
     if entries_by_height.is_empty() {
@@ -1470,7 +1486,16 @@ fn main() {
             std::process::exit(1);
         }
 
-        let formats = if url.contains("dedup") {
+        let formats = if url.contains("size-priority") {
+            // First-seen 480p variant has no known size; a later 480p
+            // variant (a different codec yt-dlp also offers at that
+            // height) does -- used to prove the picked size is the
+            // largest KNOWN one for that height, not whichever variant
+            // happened to come first in yt-dlp's list. A second height
+            // (720p) keeps this in `AwaitingFormatChoice` instead of the
+            // single-format auto-download fast path.
+            r#"[{"height":480,"vcodec":"h264"},{"height":480,"vcodec":"vp9","filesize":55555},{"height":720,"vcodec":"h264","filesize":999}]"#
+        } else if url.contains("dedup") {
             r#"[{"height":144,"vcodec":"h264"},{"height":480,"vcodec":"h264","filesize_approx":98765000},{"height":480,"vcodec":"vp9"},{"height":720,"vcodec":"h264","filesize":123456},{"height":null,"vcodec":"none"}]"#
         } else if url.contains("no-height") {
             // Shaped like yt-dlp's generic extractor resolving a
@@ -1727,6 +1752,24 @@ fn main() {
         assert_eq!(info.formats[0].size_bytes, Some(123456)); // 720p
         assert_eq!(info.formats[1].size_bytes, Some(98765000)); // 480p
         assert_eq!(info.formats[2].size_bytes, None); // 144p, no size in either field
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn probe_success_picks_largest_known_size_per_height() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://size-priority-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| {
+            matches!(j.status, ExtractStatus::AwaitingFormatChoice | ExtractStatus::Failed)
+        })
+        .await;
+
+        assert_eq!(info.formats.len(), 2);
+        let p480 = info.formats.iter().find(|f| f.label == "480p").unwrap();
+        assert_eq!(p480.size_bytes, Some(55555));
 
         std::fs::remove_dir_all(&dir).ok();
     }
