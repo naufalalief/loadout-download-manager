@@ -1240,7 +1240,7 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
             .or_insert(size_bytes);
     }
     let mut entries_by_height: Vec<(u64, Option<u64>)> = sizes_by_height.into_iter().collect();
-    entries_by_height.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    entries_by_height.sort_unstable_by_key(|&(height, _)| std::cmp::Reverse(height));
 
     if entries_by_height.is_empty() {
         return vec![ExtractFormatOption {
@@ -1265,26 +1265,33 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
 
     // Offered alongside a real video ladder only (never for the
     // single-format fallback above, which is typically a non-video
-    // file-hosting page with nothing to extract audio from).
-    let audio_size = entries.iter().find_map(|entry| {
+    // file-hosting page with nothing to extract audio from). yt-dlp can
+    // list several audio-only variants (different codecs/bitrates); fold
+    // by max rather than first-seen, same reasoning as the per-height
+    // sizes above.
+    let mut has_audio_only = false;
+    let mut best_audio_size: Option<u64> = None;
+    for entry in entries {
         let acodec = entry.get("acodec").and_then(|v| v.as_str());
         let is_audio_only = matches!(acodec, Some(a) if a != "none")
             && !matches!(entry.get("vcodec").and_then(|v| v.as_str()), Some(v) if v != "none");
         if !is_audio_only {
-            return None;
+            continue;
         }
-        Some(
-            entry
-                .get("filesize")
-                .and_then(|v| v.as_u64())
-                .or_else(|| entry.get("filesize_approx").and_then(|v| v.as_u64())),
-        )
-    });
-    if let Some(size_bytes) = audio_size {
+        has_audio_only = true;
+        let size_bytes = entry
+            .get("filesize")
+            .and_then(|v| v.as_u64())
+            .or_else(|| entry.get("filesize_approx").and_then(|v| v.as_u64()));
+        if size_bytes > best_audio_size {
+            best_audio_size = size_bytes;
+        }
+    }
+    if has_audio_only {
         options.push(ExtractFormatOption {
             label: "Audio (MP3)".to_string(),
             format_selector: "bestaudio/best".to_string(),
-            size_bytes,
+            size_bytes: best_audio_size,
             is_audio: true,
         });
     }
@@ -1502,6 +1509,13 @@ fn main() {
             // non-video file-hosting page (pixeldrain, gofile, ...): one
             // format, no `height` at all.
             r#"[{"format_id":"matroska","vcodec":null,"resolution":null}]"#
+        } else if url.contains("audio-dup-size") {
+            // First-seen audio-only entry has no known size; a later
+            // audio-only entry (yt-dlp often lists several audio
+            // codecs/bitrates) does -- used to prove the picked size is
+            // the largest KNOWN one, not whichever audio-only variant
+            // happened to come first in yt-dlp's list.
+            r#"[{"height":720,"vcodec":"h264"},{"vcodec":"none","acodec":"opus"},{"vcodec":"none","acodec":"m4a","filesize":7654321}]"#
         } else if url.contains("audio-test") {
             // A real video source: a height ladder plus one audio-only
             // entry (no vcodec, a real acodec) -- used to prove the
@@ -1822,6 +1836,27 @@ fn main() {
         // the video ladder is still there, unaffected, and none of its
         // entries claim to be audio
         assert!(info.formats.iter().filter(|f| !f.is_audio).all(|f| f.label.ends_with('p')));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn probe_success_picks_largest_known_audio_size() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://audio-dup-size-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| {
+            matches!(j.status, ExtractStatus::AwaitingFormatChoice | ExtractStatus::Failed)
+        })
+        .await;
+
+        let audio = info
+            .formats
+            .iter()
+            .find(|f| f.label == "Audio (MP3)")
+            .expect("expected an Audio (MP3) option");
+        assert_eq!(audio.size_bytes, Some(7_654_321));
 
         std::fs::remove_dir_all(&dir).ok();
     }
