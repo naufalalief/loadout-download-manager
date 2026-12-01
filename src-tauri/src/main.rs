@@ -11,6 +11,7 @@ use std::sync::Arc;
 use loadout::download::queue::QueueManager;
 use loadout::extract::binaries::BinaryManager;
 use loadout::extract::jobs::ExtractJobManager;
+use loadout::history::DownloadHistory;
 use loadout::server::{self, PairingState};
 use tauri::Manager;
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -87,6 +88,14 @@ fn main() {
         ))
     };
 
+    // Independent of every other manager above: never constructed with a
+    // dependency on `queue_manager`/`extract_jobs`, and never read by
+    // them either -- it's written to and read from only via the two
+    // Tauri commands the frontend's own status-polling loop calls.
+    let history = Arc::new(DownloadHistory::load(
+        settings::app_data_dir().join("download_history.json"),
+    ));
+
     let launched_by_autostart = std::env::args().any(|arg| arg == AUTOSTART_FLAG);
     let start_at_login = initial_settings.start_at_login;
 
@@ -106,6 +115,7 @@ fn main() {
         .manage(Arc::clone(&binaries))
         .manage(Arc::clone(&extract_jobs))
         .manage(Arc::clone(&pairing_state))
+        .manage(Arc::clone(&history))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_FLAG]),
@@ -211,6 +221,8 @@ fn main() {
             commands::remove_extract_job,
             commands::remove_extract_job_and_delete_file,
             commands::check_ytdlp_update,
+            commands::record_download_history,
+            commands::check_download_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
