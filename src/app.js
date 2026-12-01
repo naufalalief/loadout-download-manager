@@ -28,6 +28,7 @@ const settingsDownloadDirEl = document.getElementById("settings-download-dir");
 const settingsBrowseDownloadDirEl = document.getElementById("settings-browse-download-dir");
 const settingsMaxConcurrentEl = document.getElementById("settings-max-concurrent");
 const settingsSpeedLimitEl = document.getElementById("settings-speed-limit");
+const settingStartChimeEl = document.getElementById("setting-start-chime");
 const settingDownloadChimeEl = document.getElementById("setting-download-chime");
 const settingAutoRetryEl = document.getElementById("setting-auto-retry");
 const settingStartAtLoginEl = document.getElementById("setting-start-at-login");
@@ -923,6 +924,19 @@ function buildActionLink(els, action) {
 let lastDownloads = [];
 let lastExtractJobs = [];
 
+// Whether the very first `refreshList()` call (the app's initial load,
+// which can include items that were already Downloading/Completed/Failed
+// from a previous session) has finished. `handleStatusTransition` uses
+// this to tell "a row that's genuinely new since the app opened" apart
+// from "a row this poll is seeing for the first time only because the
+// app itself just started" -- without it, an ordinary direct download
+// (queued and already Downloading by the time its very first poll sees
+// it -- `QueueManager::add` schedules synchronously) or anything handed
+// off by the browser extension would never earn a start chime or a
+// history write on its own first sighting, since `els.lastStatus` starts
+// `undefined` exactly the same way a pre-existing row's does.
+let initialLoadDone = false;
+
 async function refreshList() {
   let downloads = lastDownloads;
   try {
@@ -985,6 +999,7 @@ async function refreshList() {
     }
   }
 
+  initialLoadDone = true;
   updateStatusBar(items);
 }
 
@@ -1057,18 +1072,70 @@ invoke("get_settings")
 const autoRetryCounts = new Map();
 const AUTO_RETRY_MAX_ATTEMPTS = 3;
 
-// Plays a short, soft two-tone notification chime via the Web Audio API
-// -- synthesized at runtime rather than shipping a sound asset, so
-// there's no licensing/sourcing question for what file to bundle. Never
-// throws: AudioContext can be unavailable (and in some browsers requires a
-// prior user gesture, which every path that calls this already follows,
-// since it only ever fires off the back of a poll reacting to a download
-// the user themselves started).
-function playDownloadChime() {
+// Three short notification chimes via the Web Audio API -- synthesized at
+// runtime rather than shipping sound assets, so there's no licensing/
+// sourcing question for what file to bundle. Never throw: AudioContext can
+// be unavailable (and in some browsers requires a prior user gesture, which
+// every path that calls these already follows, since they only ever fire
+// off the back of a poll reacting to a download the user themselves
+// started).
+
+// A single short, quiet tone -- deliberately less prominent than the other
+// two, since this one fires on every single item that starts transferring
+// (off by default for exactly that reason).
+function playStartChime() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = 660;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.06, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.14);
+    setTimeout(() => ctx.close().catch(() => {}), 400);
+  } catch (err) {
+    // No Web Audio support, or the browser blocked it -- the chime is a
+    // nice-to-have, never worth surfacing an error for.
+  }
+}
+
+// Ascending two-tone sweep for a successful finish.
+function playFinishChime() {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const now = ctx.currentTime;
     [880, 1108].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const start = now + i * 0.1;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.12, start + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.34);
+    });
+    setTimeout(() => ctx.close().catch(() => {}), 700);
+  } catch (err) {
+    // No Web Audio support, or the browser blocked it -- the chime is a
+    // nice-to-have, never worth surfacing an error for.
+  }
+}
+
+// Descending two-tone sweep for a failure -- the mirror of the finish
+// chime, so the two are distinguishable without looking at the screen.
+function playFailChime() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const now = ctx.currentTime;
+    [660, 440].forEach((freq, i) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
@@ -1097,11 +1164,23 @@ function playDownloadChime() {
 function handleStatusTransition(rowId, els, item) {
   const previousStatus = els.lastStatus;
   els.lastStatus = item.status;
+  // `previousStatus == null` normally means "not already
+  // Completed/Failed", so it alone would never count as a change -- but
+  // once the app's initial load has finished, `previousStatus == null`
+  // instead means "this row is genuinely new, first seen just now", and
+  // THAT counts as a real change (see `initialLoadDone`'s own doc
+  // comment).
+  const justChanged =
+    previousStatus !== item.status && (previousStatus != null || initialLoadDone);
 
-  if (previousStatus != null && previousStatus !== "Completed" && item.status === "Completed") {
-    if (currentSettings.download_chime) {
-      playDownloadChime();
-    }
+  if (justChanged && item.status === "Downloading" && currentSettings.start_chime) {
+    playStartChime();
+  }
+  if (justChanged && item.status === "Completed" && currentSettings.download_chime) {
+    playFinishChime();
+  }
+  if (justChanged && item.status === "Failed" && currentSettings.download_chime) {
+    playFailChime();
   }
 
   if (item.status !== "Failed") {
@@ -1109,7 +1188,7 @@ function handleStatusTransition(rowId, els, item) {
     return;
   }
 
-  if (previousStatus != null && previousStatus !== "Failed" && currentSettings.auto_retry_failed) {
+  if (justChanged && currentSettings.auto_retry_failed) {
     const attempts = autoRetryCounts.get(rowId) ?? 0;
     if (attempts < AUTO_RETRY_MAX_ATTEMPTS) {
       autoRetryCounts.set(rowId, attempts + 1);
@@ -1335,6 +1414,7 @@ shedBtn.addEventListener("click", async () => {
     settingsDownloadDirEl.value = settings.download_dir;
     settingsMaxConcurrentEl.value = settings.max_concurrent;
     settingsSpeedLimitEl.value = settings.default_speed_limit_bytes_per_sec ?? "";
+    setSwitch(settingStartChimeEl, settings.start_chime);
     setSwitch(settingDownloadChimeEl, settings.download_chime);
     setSwitch(settingAutoRetryEl, settings.auto_retry_failed);
     setSwitch(settingStartAtLoginEl, settings.start_at_login);
@@ -1375,6 +1455,12 @@ settingsBrowseDownloadDirEl.addEventListener("click", async () => {
 });
 
 // Each switch saves itself on click; a failed save flips it back.
+settingStartChimeEl.addEventListener("click", async () => {
+  const next = !isSwitchOn(settingStartChimeEl);
+  setSwitch(settingStartChimeEl, next);
+  if (!(await saveSettings({ start_chime: next }))) setSwitch(settingStartChimeEl, !next);
+});
+
 settingDownloadChimeEl.addEventListener("click", async () => {
   const next = !isSwitchOn(settingDownloadChimeEl);
   setSwitch(settingDownloadChimeEl, next);
