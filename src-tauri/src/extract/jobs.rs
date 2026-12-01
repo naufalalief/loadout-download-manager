@@ -31,6 +31,7 @@ pub enum ExtractStatus {
 pub struct ExtractFormatOption {
     pub label: String,
     pub format_selector: String,
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1195,7 +1196,7 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
     }
 
     let mut seen = std::collections::HashSet::new();
-    let mut heights: Vec<u64> = Vec::new();
+    let mut entries_by_height: Vec<(u64, Option<u64>)> = Vec::new();
     for entry in entries {
         if entry.get("vcodec").and_then(|v| v.as_str()) == Some("none") {
             continue;
@@ -1204,25 +1205,31 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
             continue;
         };
         if height > 0 && seen.insert(height) {
-            heights.push(height);
+            let size_bytes = entry
+                .get("filesize")
+                .and_then(|v| v.as_u64())
+                .or_else(|| entry.get("filesize_approx").and_then(|v| v.as_u64()));
+            entries_by_height.push((height, size_bytes));
         }
     }
-    heights.sort_unstable_by(|a, b| b.cmp(a));
+    entries_by_height.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-    if heights.is_empty() {
+    if entries_by_height.is_empty() {
         return vec![ExtractFormatOption {
             label: "Download".to_string(),
             format_selector: "best".to_string(),
+            size_bytes: None,
         }];
     }
 
-    heights
+    entries_by_height
         .into_iter()
-        .map(|height| ExtractFormatOption {
+        .map(|(height, size_bytes)| ExtractFormatOption {
             label: format!("{height}p"),
             format_selector: format!(
                 "bestvideo[height<={height}]+bestaudio/best[height<={height}]"
             ),
+            size_bytes,
         })
         .collect()
 }
@@ -1422,7 +1429,7 @@ fn main() {
         }
 
         let formats = if url.contains("dedup") {
-            r#"[{"height":144,"vcodec":"h264"},{"height":480,"vcodec":"h264"},{"height":480,"vcodec":"vp9"},{"height":720,"vcodec":"h264"},{"height":null,"vcodec":"none"}]"#
+            r#"[{"height":144,"vcodec":"h264"},{"height":480,"vcodec":"h264","filesize_approx":98765000},{"height":480,"vcodec":"vp9"},{"height":720,"vcodec":"h264","filesize":123456},{"height":null,"vcodec":"none"}]"#
         } else if url.contains("no-height") {
             // Shaped like yt-dlp's generic extractor resolving a
             // non-video file-hosting page (pixeldrain, gofile, ...): one
@@ -1639,6 +1646,24 @@ fn main() {
             info.formats[0].format_selector,
             "bestvideo[height<=720]+bestaudio/best[height<=720]"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn probe_success_reports_filesize_and_filesize_approx_per_format() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://dedup-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| {
+            matches!(j.status, ExtractStatus::AwaitingFormatChoice | ExtractStatus::Failed)
+        })
+        .await;
+
+        assert_eq!(info.formats[0].size_bytes, Some(123456)); // 720p
+        assert_eq!(info.formats[1].size_bytes, Some(98765000)); // 480p
+        assert_eq!(info.formats[2].size_bytes, None); // 144p, no size in either field
 
         std::fs::remove_dir_all(&dir).ok();
     }

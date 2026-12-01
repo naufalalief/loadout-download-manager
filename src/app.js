@@ -661,6 +661,12 @@ function makeQualityPicker(job) {
     const label = document.createElement("span");
     label.textContent = format.label;
     opt.appendChild(label);
+    if (format.size_bytes != null) {
+      const size = document.createElement("span");
+      size.className = "uf-size";
+      size.textContent = formatBytes(format.size_bytes);
+      opt.appendChild(size);
+    }
     let busy = false;
     opt.addEventListener("click", async () => {
       if (busy) return;
