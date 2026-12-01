@@ -32,6 +32,7 @@ pub struct ExtractFormatOption {
     pub label: String,
     pub format_selector: String,
     pub size_bytes: Option<u64>,
+    pub is_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,7 +254,7 @@ impl ExtractJobManager {
     /// subprocess is driven entirely from the cached probe result (never
     /// the live page again -- see `ExtractionCache::probe_json`).
     pub fn choose_format(&self, id: &str, format_label: &str) -> Result<(), String> {
-        let format_selector = {
+        let (format_selector, is_audio) = {
             let mut jobs = self.inner.jobs.lock().unwrap();
             let job = jobs
                 .get_mut(id)
@@ -273,9 +274,10 @@ impl ExtractJobManager {
                     format!("format '{format_label}' is not available for extract job '{id}'")
                 })?;
             let format_selector = option.format_selector.clone();
+            let is_audio = option.is_audio;
 
             job.status = ExtractStatus::Downloading;
-            format_selector
+            (format_selector, is_audio)
         };
 
         let (probe_json, headers) = {
@@ -290,7 +292,7 @@ impl ExtractJobManager {
         };
 
         self.inner
-            .spawn_download(id.to_string(), probe_json, headers, format_selector);
+            .spawn_download(id.to_string(), probe_json, headers, format_selector, is_audio);
 
         Ok(())
     }
@@ -460,6 +462,7 @@ impl Inner {
         probe_json: String,
         headers: HashMap<String, String>,
         format_selector: String,
+        is_audio: bool,
     ) {
         let Some(handle) = self.runtime.clone() else {
             return;
@@ -467,7 +470,7 @@ impl Inner {
         let inner = Arc::clone(self);
         handle.spawn(async move {
             inner
-                .run_download(id, probe_json, headers, format_selector)
+                .run_download(id, probe_json, headers, format_selector, is_audio)
                 .await;
         });
     }
@@ -708,6 +711,7 @@ impl Inner {
         // "Download"/`best` fallback).
         if let [only] = formats.as_slice() {
             let format_selector = only.format_selector.clone();
+            let is_audio = only.is_audio;
             {
                 let mut jobs = self.jobs.lock().unwrap();
                 match jobs.get_mut(&id) {
@@ -719,7 +723,7 @@ impl Inner {
                     _ => return,
                 }
             }
-            self.spawn_download(id, probe_json, headers, format_selector);
+            self.spawn_download(id, probe_json, headers, format_selector, is_audio);
             return;
         }
 
@@ -739,6 +743,7 @@ impl Inner {
         probe_json: String,
         headers: HashMap<String, String>,
         format_selector: String,
+        is_audio: bool,
     ) {
         let ytdlp = match self.resolve_ytdlp().await {
             Ok(path) => path,
@@ -806,10 +811,17 @@ impl Inner {
             .arg("--load-info-json")
             .arg(&info_json_path)
             .arg("-f")
-            .arg(&format_selector)
-            .arg("--merge-output-format")
-            .arg("mp4")
-            .arg("--ffmpeg-location")
+            .arg(&format_selector);
+        if is_audio {
+            cmd.arg("-x")
+                .arg("--audio-format")
+                .arg("mp3")
+                .arg("--embed-thumbnail")
+                .arg("--embed-metadata");
+        } else {
+            cmd.arg("--merge-output-format").arg("mp4");
+        }
+        cmd.arg("--ffmpeg-location")
             .arg(&ffmpeg_dir)
             .arg("--newline")
             // `--print` implies `--quiet` in real yt-dlp, which would
@@ -1228,17 +1240,18 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
             .or_insert(size_bytes);
     }
     let mut entries_by_height: Vec<(u64, Option<u64>)> = sizes_by_height.into_iter().collect();
-    entries_by_height.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    entries_by_height.sort_unstable_by_key(|&(height, _)| std::cmp::Reverse(height));
 
     if entries_by_height.is_empty() {
         return vec![ExtractFormatOption {
             label: "Download".to_string(),
             format_selector: "best".to_string(),
             size_bytes: None,
+            is_audio: false,
         }];
     }
 
-    entries_by_height
+    let mut options: Vec<ExtractFormatOption> = entries_by_height
         .into_iter()
         .map(|(height, size_bytes)| ExtractFormatOption {
             label: format!("{height}p"),
@@ -1246,8 +1259,44 @@ fn extract_formats(json: &Value) -> Vec<ExtractFormatOption> {
                 "bestvideo[height<={height}]+bestaudio/best[height<={height}]"
             ),
             size_bytes,
+            is_audio: false,
         })
-        .collect()
+        .collect();
+
+    // Offered alongside a real video ladder only (never for the
+    // single-format fallback above, which is typically a non-video
+    // file-hosting page with nothing to extract audio from). yt-dlp can
+    // list several audio-only variants (different codecs/bitrates); fold
+    // by max rather than first-seen, same reasoning as the per-height
+    // sizes above.
+    let mut has_audio_only = false;
+    let mut best_audio_size: Option<u64> = None;
+    for entry in entries {
+        let acodec = entry.get("acodec").and_then(|v| v.as_str());
+        let is_audio_only = matches!(acodec, Some(a) if a != "none")
+            && !matches!(entry.get("vcodec").and_then(|v| v.as_str()), Some(v) if v != "none");
+        if !is_audio_only {
+            continue;
+        }
+        has_audio_only = true;
+        let size_bytes = entry
+            .get("filesize")
+            .and_then(|v| v.as_u64())
+            .or_else(|| entry.get("filesize_approx").and_then(|v| v.as_u64()));
+        if size_bytes > best_audio_size {
+            best_audio_size = size_bytes;
+        }
+    }
+    if has_audio_only {
+        options.push(ExtractFormatOption {
+            label: "Audio (MP3)".to_string(),
+            format_selector: "bestaudio/best".to_string(),
+            size_bytes: best_audio_size,
+            is_audio: true,
+        });
+    }
+
+    options
 }
 
 /// The first non-empty line of `stderr`, trimmed. `None` if `stderr` is
@@ -1460,6 +1509,19 @@ fn main() {
             // non-video file-hosting page (pixeldrain, gofile, ...): one
             // format, no `height` at all.
             r#"[{"format_id":"matroska","vcodec":null,"resolution":null}]"#
+        } else if url.contains("audio-dup-size") {
+            // First-seen audio-only entry has no known size; a later
+            // audio-only entry (yt-dlp often lists several audio
+            // codecs/bitrates) does -- used to prove the picked size is
+            // the largest KNOWN one, not whichever audio-only variant
+            // happened to come first in yt-dlp's list.
+            r#"[{"height":720,"vcodec":"h264"},{"vcodec":"none","acodec":"opus"},{"vcodec":"none","acodec":"m4a","filesize":7654321}]"#
+        } else if url.contains("audio-test") {
+            // A real video source: a height ladder plus one audio-only
+            // entry (no vcodec, a real acodec) -- used to prove the
+            // "Audio (MP3)" option only gets added alongside a real
+            // video ladder, never for the no-height (non-video) case.
+            r#"[{"height":720,"vcodec":"h264"},{"height":480,"vcodec":"h264"},{"vcodec":"none","acodec":"opus","filesize":5000000}]"#
         } else if url.contains("generic-title-test") {
             // Shaped like yt-dlp's generic extractor: a real `extractor_key`
             // of "Generic", with a deliberately bad (id-like) `title` --
@@ -1582,6 +1644,21 @@ fn main() {
     // would -- this is the one deliberate exception.
     if embedded_url.ends_with("/empty-file") {
         println!("{}", final_path.display());
+        return;
+    }
+
+    // Mirrors real `yt-dlp -x --audio-format mp3`: the output file's
+    // extension changes to `.mp3` instead of whatever `-o`'s template
+    // would otherwise produce -- used to prove `is_audio` actually
+    // reaches this subprocess's real argument list, not just the
+    // in-process `ExtractFormatOption` the user picked.
+    if embedded_url == "stub://audio-test"
+        && joined_args.contains("--audio-format")
+        && joined_args.contains("mp3")
+    {
+        let mp3_path = final_path.with_extension("mp3");
+        let _ = fs::write(&mp3_path, b"fake mp3 bytes");
+        println!("{}", mp3_path.display());
         return;
     }
 
@@ -1732,8 +1809,73 @@ fn main() {
 
         assert_eq!(info.status, ExtractStatus::Completed);
         let labels: Vec<&str> = info.formats.iter().map(|f| f.label.as_str()).collect();
+        // Also pins that the "Audio (MP3)" option never gets added to the
+        // single-format fallback -- only a real video height ladder earns
+        // it (see probe_success_offers_an_audio_only_mp3_option_for_video_sources).
         assert_eq!(labels, vec!["Download"]);
         assert_eq!(info.formats[0].format_selector, "best");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn probe_success_offers_an_audio_only_mp3_option_for_video_sources() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://audio-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| {
+            matches!(j.status, ExtractStatus::AwaitingFormatChoice | ExtractStatus::Failed)
+        })
+        .await;
+
+        let audio = info.formats.iter().find(|f| f.label == "Audio (MP3)")
+            .expect("expected an Audio (MP3) option");
+        assert!(audio.is_audio);
+        assert_eq!(audio.size_bytes, Some(5_000_000));
+        // the video ladder is still there, unaffected, and none of its
+        // entries claim to be audio
+        assert!(info.formats.iter().filter(|f| !f.is_audio).all(|f| f.label.ends_with('p')));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn probe_success_picks_largest_known_audio_size() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://audio-dup-size-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| {
+            matches!(j.status, ExtractStatus::AwaitingFormatChoice | ExtractStatus::Failed)
+        })
+        .await;
+
+        let audio = info
+            .formats
+            .iter()
+            .find(|f| f.label == "Audio (MP3)")
+            .expect("expected an Audio (MP3) option");
+        assert_eq!(audio.size_bytes, Some(7_654_321));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn choosing_the_audio_option_passes_extraction_flags_and_produces_an_mp3() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        let id = manager.probe("stub://audio-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingFormatChoice).await;
+        manager.choose_format(&id, "Audio (MP3)").unwrap();
+
+        let info = wait_for(&manager, &id, |j| {
+            matches!(j.status, ExtractStatus::Completed | ExtractStatus::Failed)
+        })
+        .await;
+        assert_eq!(info.status, ExtractStatus::Completed, "{info:?}");
+        assert!(info.final_path.as_deref().unwrap_or("").ends_with(".mp3"), "{info:?}");
 
         std::fs::remove_dir_all(&dir).ok();
     }
