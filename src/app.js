@@ -280,7 +280,12 @@ document.getElementById("selectmodebtn").addEventListener("click", () => setSele
 document.getElementById("selection-remove-btn").addEventListener("click", async () => {
   const items = Array.from(selectedIds)
     .map((rowId) => rowsById.get(rowId)?.currentItem)
-    .filter(Boolean);
+    .filter(Boolean)
+    // Second line of defense alongside the disabled checkbox in
+    // `updateRow` -- a row can't reach here unless it's terminal.
+    .filter((item) =>
+      (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status),
+    );
   if (!items.length) return;
 
   const anyCompleted = items.some((item) => item.status === "Completed");
@@ -865,6 +870,22 @@ function updateRow(els, item) {
   els.currentItem = item;
 
   const isExtract = item.kind === "extract";
+
+  // A row can only be selected/removed in bulk while it's in a terminal
+  // status -- the same rule the single-row hover actions already follow
+  // (Remove only ever shows up for a terminal row there too). Disabling
+  // the checkbox here, every poll, also catches a row that WAS terminal
+  // when checked but then left it (e.g. an auto-retried Failed row going
+  // back to Downloading): it gets unchecked and dropped from the
+  // selection the moment that happens, so bulk remove never cancels a
+  // live transfer.
+  const isTerminal = (isExtract ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
+  els.checkbox.disabled = !isTerminal;
+  if (!isTerminal && els.checkbox.checked) {
+    els.checkbox.checked = false;
+    selectedIds.delete(els.rowId);
+    updateSelectionCount();
+  }
   const nameText = isExtract ? item.title || item.source_url : item.filename;
   if (els.cName.textContent !== nameText) {
     els.cName.textContent = nameText;
