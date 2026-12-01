@@ -19,6 +19,9 @@
             autocomplete="off"
             required
           />
+          <button type="button" class="settingsbtn" id="selectmodebtn" title="Select">
+            <svg id="selectmodebtn-icon" width="16" height="16" viewBox="0 0 24 24"></svg>
+          </button>
           <button type="button" class="settingsbtn" id="shedbtn" title="Settings">
             <svg id="shedbtn-icon" width="17" height="17" viewBox="0 0 24 24"></svg>
           </button>
@@ -252,9 +255,14 @@
         </div>
       </div>
 
-      <div class="statusbar">
+      <div class="statusbar" id="statusbar">
         <span id="status-tasks">0 items</span>
         <span id="status-working"></span>
+      </div>
+      <div class="statusbar selectionbar hidden" id="selection-bar">
+        <span id="selection-count">0 selected</span>
+        <button type="button" class="link" id="selection-remove-btn">Remove selected</button>
+        <button type="button" class="link" id="selection-cancel-btn">Cancel</button>
       </div>
     </div>
 
