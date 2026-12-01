@@ -51,6 +51,12 @@ pub struct SettingsDto {
     /// forever).
     #[serde(default)]
     pub auto_retry_failed: bool,
+    /// Whether a short chime plays when a download/extract job starts
+    /// transferring (frontend-only, same mechanism as `download_chime`).
+    /// Off by default -- unlike the finish/fail chimes, this one would
+    /// otherwise fire on every single queued item, which is noisy.
+    #[serde(default)]
+    pub start_chime: bool,
     /// Whether the app launches at OS login. Unlike the two fields above,
     /// this has a real backend effect: `commands::set_autostart` both
     /// persists it here and calls `tauri_plugin_autostart` live, and
@@ -81,6 +87,7 @@ impl Default for SettingsDto {
             default_speed_limit_bytes_per_sec: None,
             download_chime: true,
             auto_retry_failed: false,
+            start_chime: false,
             start_at_login: true,
         }
     }
