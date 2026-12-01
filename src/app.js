@@ -4,7 +4,7 @@
 // -- `window.__TAURI__` is exposed because `withGlobalTauri` is enabled in
 // `tauri.conf.json`.
 
-import { appIcon, settingsIcon } from "./icons.js";
+import { appIcon, selectModeIcon, settingsIcon } from "./icons.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -15,6 +15,7 @@ const emptyStateEl = document.getElementById("empty-state");
 
 const shedBtn = document.getElementById("shedbtn");
 const shedIconEl = document.getElementById("shedbtn-icon");
+const selectModeIconEl = document.getElementById("selectmodebtn-icon");
 const addbarIconEl = document.getElementById("addbar-icon");
 const emptyStateIconEl = document.getElementById("empty-state-icon");
 const statusTasksEl = document.getElementById("status-tasks");
@@ -245,6 +246,71 @@ const EXTRACT_BADGE = {
 // the click, and would wipe a half-typed speed limit.
 const rowsById = new Map();
 
+// Bulk-removal "Select" mode: off by default so the ledger stays as
+// uncluttered as it is today, and entered only via the addbar's
+// `#selectmodebtn` toggle. `selectedIds` holds `rowIdFor`'s ids, the same
+// keys `rowsById` uses.
+let selectionMode = false;
+const selectedIds = new Set();
+
+function updateSelectionCount() {
+  const countEl = document.getElementById("selection-count");
+  countEl.textContent = `${selectedIds.size} selected`;
+  document.getElementById("selection-remove-btn").disabled = selectedIds.size === 0;
+}
+
+function setSelectionMode(on) {
+  selectionMode = on;
+  selectedIds.clear();
+  for (const els of rowsById.values()) {
+    els.row.classList.toggle("selecting", on);
+    els.checkbox.checked = false;
+  }
+  document.getElementById("selection-bar").classList.toggle("hidden", !on);
+  document.getElementById("statusbar").classList.toggle("hidden", on);
+  updateSelectionCount();
+}
+
+document.getElementById("selectmodebtn").addEventListener("click", () => setSelectionMode(!selectionMode));
+
+// Removes every checked item in one action. Deliberately does not call
+// the existing single-item `removeItem()` (which prompts per item) --
+// asks once for the whole batch instead, then calls the same four
+// existing remove commands directly.
+document.getElementById("selection-remove-btn").addEventListener("click", async () => {
+  const items = Array.from(selectedIds)
+    .map((rowId) => rowsById.get(rowId)?.currentItem)
+    .filter(Boolean);
+  if (!items.length) return;
+
+  const anyCompleted = items.some((item) => item.status === "Completed");
+  let deleteFiles = false;
+  if (anyCompleted) {
+    deleteFiles = await confirmModal({
+      message: `Delete the downloaded file(s) too? (${items.length} item${items.length === 1 ? "" : "s"} selected)`,
+      confirmLabel: "Delete files",
+      cancelLabel: "Keep files",
+      danger: true,
+    });
+  }
+
+  for (const item of items) {
+    const isExtract = item.kind === "extract";
+    const removeCmd = deleteFiles && item.status === "Completed"
+      ? (isExtract ? "remove_extract_job_and_delete_file" : "remove_download_and_delete_file")
+      : (isExtract ? "remove_extract_job" : "remove_download");
+    try {
+      await invoke(removeCmd, { id: item.id });
+    } catch (err) {
+      console.error(`${removeCmd} failed for ${item.id}:`, err);
+    }
+  }
+  setSelectionMode(false);
+  await refreshList();
+});
+
+document.getElementById("selection-cancel-btn").addEventListener("click", () => setSelectionMode(false));
+
 // Extract-job rows are kept in `rowsById` alongside HTTP download rows,
 // keyed by this prefixed id so a yt-dlp job's uuid can never collide with
 // an HTTP download's.
@@ -263,6 +329,10 @@ function createRow(item) {
 
   const row = document.createElement("div");
   row.className = "trow";
+  // Keeps a row created while selection mode is already active (e.g. a
+  // new item arriving mid-selection) in sync with the current mode,
+  // instead of only rows that existed when `setSelectionMode` last ran.
+  row.classList.toggle("selecting", selectionMode);
   // Focusable so a keyboard user can Tab onto the row itself and reveal
   // `.acts` via `:focus-within` (below) -- without this, `.acts`'s buttons
   // stay `display:none` until hovered, and a `display:none` element can
@@ -270,6 +340,10 @@ function createRow(item) {
   // straight over every row's actions.
   row.tabIndex = 0;
 
+  const cSelect = makeCell("c-select");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  cSelect.appendChild(checkbox);
   const cName = makeCell("c-name");
   const cProgress = makeCell("c-progress");
   const cSize = makeCell("c-size");
@@ -278,7 +352,7 @@ function createRow(item) {
   // Hover-only action links (CSS swaps `.acts` in for `.c-status` on hover
   // or keyboard focus -- see `.trow:focus-within` in styles.css).
   const acts = makeCell("acts");
-  row.append(cName, cProgress, cSize, cStatus, cDate, acts);
+  row.append(cSelect, cName, cProgress, cSize, cStatus, cDate, acts);
 
   // The row's one accordion panel -- right-click menu and the per-download
   // speed-limit form both render into this (see `openUnfold`/
@@ -291,6 +365,7 @@ function createRow(item) {
   const els = {
     rowId,
     row,
+    checkbox,
     cName,
     cProgress,
     cSize,
@@ -303,6 +378,12 @@ function createRow(item) {
     currentItem: null,
     lastStatus: undefined,
   };
+
+  checkbox.addEventListener("click", (event) => event.stopPropagation());
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) selectedIds.add(els.rowId); else selectedIds.delete(els.rowId);
+    updateSelectionCount();
+  });
 
   // Right-click opens the row's unfold (FDM/IDM-style), double-click a
   // finished row to open its file directly -- both read `els.currentItem`
@@ -1511,6 +1592,7 @@ setupOpenFolderBtn.addEventListener("click", async () => {
 // Settings gear, addbar arrow, and empty-state icon: all static (never
 // change at runtime), so rendered once here.
 renderIconInto(shedIconEl, settingsIcon);
+renderIconInto(selectModeIconEl, selectModeIcon);
 renderIconInto(addbarIconEl, appIcon);
 renderIconInto(emptyStateIconEl, appIcon);
 
