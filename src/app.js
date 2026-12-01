@@ -4,7 +4,7 @@
 // -- `window.__TAURI__` is exposed because `withGlobalTauri` is enabled in
 // `tauri.conf.json`.
 
-import { appIcon, settingsIcon } from "./icons.js";
+import { appIcon, selectModeIcon, settingsIcon } from "./icons.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -15,6 +15,7 @@ const emptyStateEl = document.getElementById("empty-state");
 
 const shedBtn = document.getElementById("shedbtn");
 const shedIconEl = document.getElementById("shedbtn-icon");
+const selectModeIconEl = document.getElementById("selectmodebtn-icon");
 const addbarIconEl = document.getElementById("addbar-icon");
 const emptyStateIconEl = document.getElementById("empty-state-icon");
 const statusTasksEl = document.getElementById("status-tasks");
@@ -28,6 +29,7 @@ const settingsDownloadDirEl = document.getElementById("settings-download-dir");
 const settingsBrowseDownloadDirEl = document.getElementById("settings-browse-download-dir");
 const settingsMaxConcurrentEl = document.getElementById("settings-max-concurrent");
 const settingsSpeedLimitEl = document.getElementById("settings-speed-limit");
+const settingStartChimeEl = document.getElementById("setting-start-chime");
 const settingDownloadChimeEl = document.getElementById("setting-download-chime");
 const settingAutoRetryEl = document.getElementById("setting-auto-retry");
 const settingStartAtLoginEl = document.getElementById("setting-start-at-login");
@@ -245,6 +247,76 @@ const EXTRACT_BADGE = {
 // the click, and would wipe a half-typed speed limit.
 const rowsById = new Map();
 
+// Bulk-removal "Select" mode: off by default so the ledger stays as
+// uncluttered as it is today, and entered only via the addbar's
+// `#selectmodebtn` toggle. `selectedIds` holds `rowIdFor`'s ids, the same
+// keys `rowsById` uses.
+let selectionMode = false;
+const selectedIds = new Set();
+
+function updateSelectionCount() {
+  const countEl = document.getElementById("selection-count");
+  countEl.textContent = `${selectedIds.size} selected`;
+  document.getElementById("selection-remove-btn").disabled = selectedIds.size === 0;
+}
+
+function setSelectionMode(on) {
+  selectionMode = on;
+  selectedIds.clear();
+  for (const els of rowsById.values()) {
+    els.row.classList.toggle("selecting", on);
+    els.checkbox.checked = false;
+  }
+  document.getElementById("selection-bar").classList.toggle("hidden", !on);
+  document.getElementById("statusbar").classList.toggle("hidden", on);
+  updateSelectionCount();
+}
+
+document.getElementById("selectmodebtn").addEventListener("click", () => setSelectionMode(!selectionMode));
+
+// Removes every checked item in one action. Deliberately does not call
+// the existing single-item `removeItem()` (which prompts per item) --
+// asks once for the whole batch instead, then calls the same four
+// existing remove commands directly.
+document.getElementById("selection-remove-btn").addEventListener("click", async () => {
+  const items = Array.from(selectedIds)
+    .map((rowId) => rowsById.get(rowId)?.currentItem)
+    .filter(Boolean)
+    // Second line of defense alongside the disabled checkbox in
+    // `updateRow` -- a row can't reach here unless it's terminal.
+    .filter((item) =>
+      (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status),
+    );
+  if (!items.length) return;
+
+  const anyCompleted = items.some((item) => item.status === "Completed");
+  let deleteFiles = false;
+  if (anyCompleted) {
+    deleteFiles = await confirmModal({
+      message: `Delete the downloaded file(s) too? (${items.length} item${items.length === 1 ? "" : "s"} selected)`,
+      confirmLabel: "Delete files",
+      cancelLabel: "Keep files",
+      danger: true,
+    });
+  }
+
+  for (const item of items) {
+    const isExtract = item.kind === "extract";
+    const removeCmd = deleteFiles && item.status === "Completed"
+      ? (isExtract ? "remove_extract_job_and_delete_file" : "remove_download_and_delete_file")
+      : (isExtract ? "remove_extract_job" : "remove_download");
+    try {
+      await invoke(removeCmd, { id: item.id });
+    } catch (err) {
+      console.error(`${removeCmd} failed for ${item.id}:`, err);
+    }
+  }
+  setSelectionMode(false);
+  await refreshList();
+});
+
+document.getElementById("selection-cancel-btn").addEventListener("click", () => setSelectionMode(false));
+
 // Extract-job rows are kept in `rowsById` alongside HTTP download rows,
 // keyed by this prefixed id so a yt-dlp job's uuid can never collide with
 // an HTTP download's.
@@ -263,6 +335,10 @@ function createRow(item) {
 
   const row = document.createElement("div");
   row.className = "trow";
+  // Keeps a row created while selection mode is already active (e.g. a
+  // new item arriving mid-selection) in sync with the current mode,
+  // instead of only rows that existed when `setSelectionMode` last ran.
+  row.classList.toggle("selecting", selectionMode);
   // Focusable so a keyboard user can Tab onto the row itself and reveal
   // `.acts` via `:focus-within` (below) -- without this, `.acts`'s buttons
   // stay `display:none` until hovered, and a `display:none` element can
@@ -270,6 +346,10 @@ function createRow(item) {
   // straight over every row's actions.
   row.tabIndex = 0;
 
+  const cSelect = makeCell("c-select");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  cSelect.appendChild(checkbox);
   const cName = makeCell("c-name");
   const cProgress = makeCell("c-progress");
   const cSize = makeCell("c-size");
@@ -278,7 +358,7 @@ function createRow(item) {
   // Hover-only action links (CSS swaps `.acts` in for `.c-status` on hover
   // or keyboard focus -- see `.trow:focus-within` in styles.css).
   const acts = makeCell("acts");
-  row.append(cName, cProgress, cSize, cStatus, cDate, acts);
+  row.append(cSelect, cName, cProgress, cSize, cStatus, cDate, acts);
 
   // The row's one accordion panel -- right-click menu and the per-download
   // speed-limit form both render into this (see `openUnfold`/
@@ -291,6 +371,7 @@ function createRow(item) {
   const els = {
     rowId,
     row,
+    checkbox,
     cName,
     cProgress,
     cSize,
@@ -303,6 +384,12 @@ function createRow(item) {
     currentItem: null,
     lastStatus: undefined,
   };
+
+  checkbox.addEventListener("click", (event) => event.stopPropagation());
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) selectedIds.add(els.rowId); else selectedIds.delete(els.rowId);
+    updateSelectionCount();
+  });
 
   // Right-click opens the row's unfold (FDM/IDM-style), double-click a
   // finished row to open its file directly -- both read `els.currentItem`
@@ -661,6 +748,12 @@ function makeQualityPicker(job) {
     const label = document.createElement("span");
     label.textContent = format.label;
     opt.appendChild(label);
+    if (format.size_bytes != null) {
+      const size = document.createElement("span");
+      size.className = "uf-size";
+      size.textContent = formatBytes(format.size_bytes);
+      opt.appendChild(size);
+    }
     let busy = false;
     opt.addEventListener("click", async () => {
       if (busy) return;
@@ -784,6 +877,22 @@ function updateRow(els, item) {
   els.currentItem = item;
 
   const isExtract = item.kind === "extract";
+
+  // A row can only be selected/removed in bulk while it's in a terminal
+  // status -- the same rule the single-row hover actions already follow
+  // (Remove only ever shows up for a terminal row there too). Disabling
+  // the checkbox here, every poll, also catches a row that WAS terminal
+  // when checked but then left it (e.g. an auto-retried Failed row going
+  // back to Downloading): it gets unchecked and dropped from the
+  // selection the moment that happens, so bulk remove never cancels a
+  // live transfer.
+  const isTerminal = (isExtract ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
+  els.checkbox.disabled = !isTerminal;
+  if (!isTerminal && els.checkbox.checked) {
+    els.checkbox.checked = false;
+    selectedIds.delete(els.rowId);
+    updateSelectionCount();
+  }
   const nameText = isExtract ? item.title || item.source_url : item.filename;
   if (els.cName.textContent !== nameText) {
     els.cName.textContent = nameText;
@@ -923,14 +1032,17 @@ function buildActionLink(els, action) {
 let lastDownloads = [];
 let lastExtractJobs = [];
 
-// False until the first poll has fully run once. A row's `lastStatus` is
-// null both on the app's very first poll (every pre-existing item looks
-// "new" -- not a real transition, so no chime/history write) and for any
-// row added for the first time on a LATER poll (a real transition that
-// just happens to be this row's first sighting -- e.g. a short job that's
-// already Completed by the time it's first rendered). `handleStatusTransition`
-// tells these apart by requiring either a real previous status or that the
-// initial poll has already finished.
+// Whether the very first `refreshList()` call (the app's initial load,
+// which can include items that were already Downloading/Completed/Failed
+// from a previous session) has finished. `handleStatusTransition` uses
+// this to tell "a row that's genuinely new since the app opened" apart
+// from "a row this poll is seeing for the first time only because the
+// app itself just started" -- without it, an ordinary direct download
+// (queued and already Downloading by the time its very first poll sees
+// it -- `QueueManager::add` schedules synchronously) or anything handed
+// off by the browser extension would never earn a start chime or a
+// history write on its own first sighting, since `els.lastStatus` starts
+// `undefined` exactly the same way a pre-existing row's does.
 let initialLoadDone = false;
 
 async function refreshList() {
@@ -1088,18 +1200,70 @@ invoke("get_settings")
 const autoRetryCounts = new Map();
 const AUTO_RETRY_MAX_ATTEMPTS = 3;
 
-// Plays a short, soft two-tone notification chime via the Web Audio API
-// -- synthesized at runtime rather than shipping a sound asset, so
-// there's no licensing/sourcing question for what file to bundle. Never
-// throws: AudioContext can be unavailable (and in some browsers requires a
-// prior user gesture, which every path that calls this already follows,
-// since it only ever fires off the back of a poll reacting to a download
-// the user themselves started).
-function playDownloadChime() {
+// Three short notification chimes via the Web Audio API -- synthesized at
+// runtime rather than shipping sound assets, so there's no licensing/
+// sourcing question for what file to bundle. Never throw: AudioContext can
+// be unavailable (and in some browsers requires a prior user gesture, which
+// every path that calls these already follows, since they only ever fire
+// off the back of a poll reacting to a download the user themselves
+// started).
+
+// A single short, quiet tone -- deliberately less prominent than the other
+// two, since this one fires on every single item that starts transferring
+// (off by default for exactly that reason).
+function playStartChime() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = 660;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.06, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.14);
+    setTimeout(() => ctx.close().catch(() => {}), 400);
+  } catch (err) {
+    // No Web Audio support, or the browser blocked it -- the chime is a
+    // nice-to-have, never worth surfacing an error for.
+  }
+}
+
+// Ascending two-tone sweep for a successful finish.
+function playFinishChime() {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const now = ctx.currentTime;
     [880, 1108].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const start = now + i * 0.1;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.12, start + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.34);
+    });
+    setTimeout(() => ctx.close().catch(() => {}), 700);
+  } catch (err) {
+    // No Web Audio support, or the browser blocked it -- the chime is a
+    // nice-to-have, never worth surfacing an error for.
+  }
+}
+
+// Descending two-tone sweep for a failure -- the mirror of the finish
+// chime, so the two are distinguishable without looking at the screen.
+function playFailChime() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const now = ctx.currentTime;
+    [660, 440].forEach((freq, i) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
@@ -1131,9 +1295,12 @@ function handleStatusTransition(rowId, els, item) {
   els.lastStatus = item.status;
   const justChanged = previousStatus !== item.status && (previousStatus != null || initialLoadDone);
 
+  if (justChanged && item.status === "Downloading" && currentSettings.start_chime) {
+    playStartChime();
+  }
   if (justChanged && item.status === "Completed") {
     if (currentSettings.download_chime) {
-      playDownloadChime();
+      playFinishChime();
     }
     const url = item.kind === "extract" ? item.source_url : item.url;
     const destPath = item.kind === "extract" ? item.final_path : item.dest_path;
@@ -1143,13 +1310,16 @@ function handleStatusTransition(rowId, els, item) {
       );
     }
   }
+  if (justChanged && item.status === "Failed" && currentSettings.download_chime) {
+    playFailChime();
+  }
 
   if (item.status !== "Failed") {
     autoRetryCounts.delete(rowId);
     return;
   }
 
-  if (previousStatus != null && previousStatus !== "Failed" && currentSettings.auto_retry_failed) {
+  if (justChanged && currentSettings.auto_retry_failed) {
     const attempts = autoRetryCounts.get(rowId) ?? 0;
     if (attempts < AUTO_RETRY_MAX_ATTEMPTS) {
       autoRetryCounts.set(rowId, attempts + 1);
@@ -1375,6 +1545,7 @@ shedBtn.addEventListener("click", async () => {
     settingsDownloadDirEl.value = settings.download_dir;
     settingsMaxConcurrentEl.value = settings.max_concurrent;
     settingsSpeedLimitEl.value = settings.default_speed_limit_bytes_per_sec ?? "";
+    setSwitch(settingStartChimeEl, settings.start_chime);
     setSwitch(settingDownloadChimeEl, settings.download_chime);
     setSwitch(settingAutoRetryEl, settings.auto_retry_failed);
     setSwitch(settingStartAtLoginEl, settings.start_at_login);
@@ -1415,6 +1586,12 @@ settingsBrowseDownloadDirEl.addEventListener("click", async () => {
 });
 
 // Each switch saves itself on click; a failed save flips it back.
+settingStartChimeEl.addEventListener("click", async () => {
+  const next = !isSwitchOn(settingStartChimeEl);
+  setSwitch(settingStartChimeEl, next);
+  if (!(await saveSettings({ start_chime: next }))) setSwitch(settingStartChimeEl, !next);
+});
+
 settingDownloadChimeEl.addEventListener("click", async () => {
   const next = !isSwitchOn(settingDownloadChimeEl);
   setSwitch(settingDownloadChimeEl, next);
@@ -1551,6 +1728,7 @@ setupOpenFolderBtn.addEventListener("click", async () => {
 // Settings gear, addbar arrow, and empty-state icon: all static (never
 // change at runtime), so rendered once here.
 renderIconInto(shedIconEl, settingsIcon);
+renderIconInto(selectModeIconEl, selectModeIcon);
 renderIconInto(addbarIconEl, appIcon);
 renderIconInto(emptyStateIconEl, appIcon);
 
