@@ -923,6 +923,16 @@ function buildActionLink(els, action) {
 let lastDownloads = [];
 let lastExtractJobs = [];
 
+// False until the first poll has fully run once. A row's `lastStatus` is
+// null both on the app's very first poll (every pre-existing item looks
+// "new" -- not a real transition, so no chime/history write) and for any
+// row added for the first time on a LATER poll (a real transition that
+// just happens to be this row's first sighting -- e.g. a short job that's
+// already Completed by the time it's first rendered). `handleStatusTransition`
+// tells these apart by requiring either a real previous status or that the
+// initial poll has already finished.
+let initialLoadDone = false;
+
 async function refreshList() {
   let downloads = lastDownloads;
   try {
@@ -985,6 +995,7 @@ async function refreshList() {
     }
   }
 
+  initialLoadDone = true;
   updateStatusBar(items);
 }
 
@@ -1108,17 +1119,19 @@ function playDownloadChime() {
   }
 }
 
-// Reacts to a row's status actually CHANGING since the last poll --
-// never to its current value alone, so a job that was already Completed/
-// Failed when the app started (or when this row was first seen) never
-// fires a chime or an auto-retry it didn't just newly earn. `els.lastStatus`
-// is `undefined` on a row's first sight, which the `previousStatus != null`
-// check below treats the same as "not already Completed/Failed".
+// Reacts to a row's status actually CHANGING since the last poll -- never
+// to its current value alone, so a job that was already Completed/Failed
+// before the app's first poll finished never fires a chime, history write,
+// or auto-retry it didn't just newly earn. `justChanged` (see
+// `initialLoadDone` above) still fires for a row's first sighting when
+// that sighting happens after the initial load, since that's a real
+// transition this app simply hadn't polled yet.
 function handleStatusTransition(rowId, els, item) {
   const previousStatus = els.lastStatus;
   els.lastStatus = item.status;
+  const justChanged = previousStatus !== item.status && (previousStatus != null || initialLoadDone);
 
-  if (previousStatus != null && previousStatus !== "Completed" && item.status === "Completed") {
+  if (justChanged && item.status === "Completed") {
     if (currentSettings.download_chime) {
       playDownloadChime();
     }
