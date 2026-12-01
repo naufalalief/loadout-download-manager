@@ -4,4 +4,5 @@
 
 pub mod download;
 pub mod extract;
+pub mod history;
 pub mod server;

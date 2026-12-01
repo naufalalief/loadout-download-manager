@@ -12,6 +12,7 @@ use loadout::download::queue::QueueManager;
 use loadout::download::types::{DownloadInfo, DownloadRequest};
 use loadout::extract::binaries::BinaryManager;
 use loadout::extract::jobs::{ExtractJobInfo, ExtractJobManager};
+use loadout::history::DownloadHistory;
 use loadout::server::{PAIRING_MODE_DURATION, PairedProfileInfo, PairingState};
 use reqwest::header::{CONTENT_TYPE, RANGE, USER_AGENT};
 use tauri::{Manager, State};
@@ -457,4 +458,29 @@ pub async fn check_ytdlp_update(binaries: State<'_, Arc<BinaryManager>>) -> Resu
         .await
         .map(|_| "yt-dlp updated to the latest version.".to_string())
         .map_err(|e| e.to_string())
+}
+
+/// Records that `url` finished downloading to `dest_path` -- called from
+/// the frontend's own status-polling loop the moment a download/extract
+/// job it's tracking reaches `Completed`.
+#[tauri::command]
+pub fn record_download_history(
+    url: String,
+    dest_path: String,
+    history: State<Arc<DownloadHistory>>,
+) {
+    history.record(url, dest_path);
+}
+
+/// Returns the previously-downloaded file's path only if history has an
+/// entry for `url` AND that file still exists on disk -- a file deleted
+/// since (by the user, or by `remove_..._and_delete_file`) must never be
+/// offered as "still there". Backs the addbar's "you already downloaded
+/// this" duplicate-link warning.
+#[tauri::command]
+pub fn check_download_history(url: String, history: State<Arc<DownloadHistory>>) -> Option<String> {
+    history
+        .lookup(&url)
+        .filter(loadout::history::still_exists)
+        .map(|entry| entry.dest_path)
 }

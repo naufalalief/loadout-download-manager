@@ -1025,6 +1025,26 @@ addFormEl.addEventListener("submit", async (event) => {
   const url = addUrlEl.value.trim();
 
   try {
+    try {
+      const existing = await invoke("check_download_history", { url });
+      if (existing) {
+        const openInstead = await confirmModal({
+          message: `You already downloaded this:\n${existing}\n\nOpen the existing file instead of downloading it again?`,
+          confirmLabel: "Open existing",
+          cancelLabel: "Download again",
+        });
+        if (openInstead) {
+          await invoke("open_path_in_default_app", { path: existing });
+          addUrlEl.value = "";
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("check_download_history failed:", err);
+      // Fall through to the normal smart_add path -- a broken history
+      // check must never block an otherwise-working download.
+    }
+
     // Routes to a direct download or a yt-dlp extraction (YouTube, Vimeo,
     // pixeldrain, Google Drive, gofile, ...) depending on what `url` turns
     // out to be -- see `smart_add`'s doc comment.
@@ -1101,6 +1121,13 @@ function handleStatusTransition(rowId, els, item) {
   if (previousStatus != null && previousStatus !== "Completed" && item.status === "Completed") {
     if (currentSettings.download_chime) {
       playDownloadChime();
+    }
+    const url = item.kind === "extract" ? item.source_url : item.url;
+    const destPath = item.kind === "extract" ? item.final_path : item.dest_path;
+    if (url && destPath) {
+      invoke("record_download_history", { url, destPath }).catch((err) =>
+        console.error("record_download_history failed:", err),
+      );
     }
   }
 
