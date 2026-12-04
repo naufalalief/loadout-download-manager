@@ -85,6 +85,7 @@ fn main() {
             Arc::clone(&binaries),
             Arc::new(|| {}),
             initial_settings.max_concurrent,
+            settings::app_data_dir().join("extract_jobs.json"),
         ))
     };
 

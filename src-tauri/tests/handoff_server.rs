@@ -62,6 +62,7 @@ fn new_extract_jobs(download_dir: &std::path::Path) -> Arc<ExtractJobManager> {
         stub.clone(),
         stub,
         Arc::new(|| {}),
+        download_dir.join("extract_jobs_state.json"),
     ))
 }
 

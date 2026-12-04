@@ -1,7 +1,8 @@
 //! Drives `yt-dlp` subprocesses to probe a page URL for downloadable
-//! formats and then download the chosen one, tracking each such
-//! "extract job" entirely in memory (see the plan's Global Constraints:
-//! extract jobs are never persisted, unlike `QueueManager`'s queue).
+//! formats and then download the chosen one. Each such "extract job" is
+//! persisted to its own JSON state file (see `Inner::persist_jobs`),
+//! mirroring `QueueManager`'s own queue persistence, so a finished
+//! extraction still shows up after the app restarts.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ pub enum ExtractStatus {
     Canceled,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractFormatOption {
     pub label: String,
     pub format_selector: String,
@@ -35,7 +36,7 @@ pub struct ExtractFormatOption {
     pub is_audio: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractJobInfo {
     pub id: String,
     pub source_url: String,
@@ -59,8 +60,9 @@ pub struct ExtractJobInfo {
 /// it, plus (once a probe has succeeded) the raw `--dump-single-json`
 /// stdout that produced its `formats`. Kept separate from `ExtractJobInfo`
 /// (the same shape `QueueManager` uses for its own `headers` side channel)
-/// so it's never accidentally swept into `ExtractJobInfo` if that type
-/// gains `Deserialize`/persistence later. Retained until the job reaches
+/// so it never ends up serialized into `ExtractJobInfo`'s own persisted
+/// state file now that that type has `Deserialize`/persistence (see
+/// `Inner::persist_jobs`). Retained until the job reaches
 /// `Completed` or `Canceled`, so a `Failed` job can still be retried.
 ///
 /// `probe_json` is what lets `choose_format` never re-probe the live page:
@@ -110,8 +112,16 @@ struct Inner {
     /// callback once one is available, from inside `.setup()`.
     on_new_job: Mutex<Arc<dyn Fn() + Send + Sync>>,
 
-    /// The tracked jobs, keyed by id.
+    /// The tracked jobs, keyed by id. Persisted to `state_file` on every
+    /// status change (never on a bare progress update) by
+    /// `persist_jobs` -- see that method's doc comment.
     jobs: Mutex<HashMap<String, ExtractJobInfo>>,
+
+    /// Where `jobs` is persisted -- a flat JSON file loaded once at
+    /// construction and rewritten on every status change, same
+    /// convention as `QueueManager`'s own `state_file`/`persistence`
+    /// module.
+    state_file: PathBuf,
 
     /// See [`ExtractionCache`].
     cache: Mutex<HashMap<String, ExtractionCache>>,
@@ -149,12 +159,14 @@ impl ExtractJobManager {
         binaries: Arc<BinaryManager>,
         on_new_job: Arc<dyn Fn() + Send + Sync>,
         max_concurrent: usize,
+        state_file: PathBuf,
     ) -> Self {
         Self::construct(
             download_dir,
             BinarySource::Managed(binaries),
             on_new_job,
             max_concurrent,
+            state_file,
         )
     }
 
@@ -164,6 +176,7 @@ impl ExtractJobManager {
         ytdlp_path: PathBuf,
         ffmpeg_path: PathBuf,
         on_new_job: Arc<dyn Fn() + Send + Sync>,
+        state_file: PathBuf,
     ) -> Self {
         Self::construct(
             download_dir,
@@ -179,6 +192,7 @@ impl ExtractJobManager {
             // `tokio::sync::Semaphore`'s own internal permit cap, so use
             // its `MAX_PERMITS` constant instead.
             tokio::sync::Semaphore::MAX_PERMITS,
+            state_file,
         )
     }
 
@@ -187,14 +201,34 @@ impl ExtractJobManager {
         binaries: BinarySource,
         on_new_job: Arc<dyn Fn() + Send + Sync>,
         max_concurrent: usize,
+        state_file: PathBuf,
     ) -> Self {
+        // A job that was still `Probing`/`AwaitingFormatChoice`/
+        // `Downloading` when this was last saved has no live subprocess
+        // to attach to any more (and, for `AwaitingFormatChoice`, no
+        // cached probe JSON either -- that cache is deliberately
+        // in-memory-only, see `ExtractionCache`) -- surfaced as a clean
+        // `Failed` entry rather than either resuming into a broken state
+        // or silently vanishing.
+        let mut jobs = load_extract_jobs(&state_file);
+        for job in jobs.values_mut() {
+            if !matches!(
+                job.status,
+                ExtractStatus::Completed | ExtractStatus::Failed | ExtractStatus::Canceled
+            ) {
+                job.status = ExtractStatus::Failed;
+                job.error = Some("interrupted by app restart".to_string());
+            }
+        }
+
         let inner = Arc::new(Inner {
             download_dir: Mutex::new(download_dir),
             binaries,
             on_new_job: Mutex::new(on_new_job),
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(jobs),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
+            state_file,
             runtime: tokio::runtime::Handle::try_current().ok(),
             concurrency: tokio::sync::Semaphore::new(max_concurrent.max(1)),
         });
@@ -234,6 +268,7 @@ impl ExtractJobManager {
                 created_at: now_unix(),
             },
         );
+        self.inner.persist_jobs();
         self.inner.cache.lock().unwrap().insert(
             id.clone(),
             ExtractionCache {
@@ -290,6 +325,7 @@ impl ExtractJobManager {
             job.downloaded_bytes = 0;
             (format_selector, is_audio)
         };
+        self.inner.persist_jobs();
 
         let (probe_json, headers) = {
             let cache = self.inner.cache.lock().unwrap();
@@ -338,6 +374,7 @@ impl ExtractJobManager {
         if !became_canceled {
             return;
         }
+        self.inner.persist_jobs();
 
         // The job's lifetime has definitively ended: it can never be
         // retried from `Canceled`, so the cache no longer needs to be kept.
@@ -365,6 +402,7 @@ impl ExtractJobManager {
             job.title = String::new();
             job.formats.clear();
         }
+        self.inner.persist_jobs();
 
         let (source_url, headers) = {
             let cache = self.inner.cache.lock().unwrap();
@@ -405,6 +443,7 @@ impl ExtractJobManager {
 
         jobs.remove(id);
         drop(jobs);
+        self.inner.persist_jobs();
 
         self.inner.cache.lock().unwrap().remove(id);
 
@@ -486,20 +525,40 @@ impl Inner {
         });
     }
 
+    /// Writes every tracked job to `state_file` -- called after any
+    /// status change (never from the high-frequency progress-byte update
+    /// in `run_download`'s stdout loop, which stays in-memory-only until
+    /// the job's next real status change, same convention as
+    /// `QueueManager::update_in_memory`). The `jobs` lock is held only to
+    /// clone the snapshot, never during the file I/O.
+    fn persist_jobs(&self) {
+        let snapshot = self.jobs.lock().unwrap().clone();
+        if let Err(e) = save_extract_jobs(&self.state_file, &snapshot) {
+            eprintln!("extract job manager: failed to save state: {e}");
+        }
+    }
+
     /// Marks `id` `Failed` with `message`, unless it's already `Canceled`
     /// (cancellation always wins). Leaves the extraction cache alone so a
     /// `retry()` can still use it. Always clears any live-subprocess entry
     /// for `id`.
     fn fail(&self, id: &str, message: impl Into<String>) {
         let mut jobs = self.jobs.lock().unwrap();
-        if let Some(job) = jobs.get_mut(id) {
+        let changed = if let Some(job) = jobs.get_mut(id) {
             if job.status == ExtractStatus::Canceled {
-                return;
+                false
+            } else {
+                job.status = ExtractStatus::Failed;
+                job.error = Some(message.into());
+                true
             }
-            job.status = ExtractStatus::Failed;
-            job.error = Some(message.into());
-        }
+        } else {
+            false
+        };
         drop(jobs);
+        if changed {
+            self.persist_jobs();
+        }
         self.children.lock().unwrap().remove(id);
     }
 
@@ -510,18 +569,25 @@ impl Inner {
     /// can open it or reveal it in the file manager.
     fn complete(&self, id: &str, final_path: String) {
         let mut jobs = self.jobs.lock().unwrap();
-        if let Some(job) = jobs.get_mut(id) {
+        let changed = if let Some(job) = jobs.get_mut(id) {
             if job.status == ExtractStatus::Canceled {
-                return;
+                false
+            } else {
+                job.status = ExtractStatus::Completed;
+                job.error = None;
+                job.final_path = Some(final_path);
+                if let Some(total) = job.total_bytes {
+                    job.downloaded_bytes = total;
+                }
+                true
             }
-            job.status = ExtractStatus::Completed;
-            job.error = None;
-            job.final_path = Some(final_path);
-            if let Some(total) = job.total_bytes {
-                job.downloaded_bytes = total;
-            }
-        }
+        } else {
+            false
+        };
         drop(jobs);
+        if changed {
+            self.persist_jobs();
+        }
         self.cache.lock().unwrap().remove(id);
         self.children.lock().unwrap().remove(id);
     }
@@ -738,17 +804,26 @@ impl Inner {
                     _ => return,
                 }
             }
+            self.persist_jobs();
             self.spawn_download(id, probe_json, headers, format_selector, is_audio);
             return;
         }
 
-        let mut jobs = self.jobs.lock().unwrap();
-        if let Some(job) = jobs.get_mut(&id)
-            && job.status != ExtractStatus::Canceled
-        {
-            job.title = title;
-            job.formats = formats;
-            job.status = ExtractStatus::AwaitingFormatChoice;
+        let changed = {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(job) = jobs.get_mut(&id)
+                && job.status != ExtractStatus::Canceled
+            {
+                job.title = title;
+                job.formats = formats;
+                job.status = ExtractStatus::AwaitingFormatChoice;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.persist_jobs();
         }
     }
 
@@ -1389,6 +1464,45 @@ fn parse_size(s: &str) -> Option<u64> {
     Some((number * multiplier) as u64)
 }
 
+/// Writes `jobs` to `path` as JSON -- same atomic tmp-file-then-rename
+/// approach as `download::persistence::save_state`, so a crash or a
+/// concurrent reader only ever observes a complete previous or new state,
+/// never a half-written file.
+fn save_extract_jobs(path: &Path, jobs: &HashMap<String, ExtractJobInfo>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let json = serde_json::to_string_pretty(jobs)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    std::fs::rename(&tmp, path)
+}
+
+/// Reads `path`'s persisted jobs, falling back to an empty map if the file
+/// doesn't exist yet or fails to parse -- same "no usable prior state ==
+/// fresh start" convention `download::persistence::load_state`/
+/// `SettingsStore::load` use.
+fn load_extract_jobs(path: &Path) -> HashMap<String, ExtractJobInfo> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| serde_json::from_str(&contents).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1803,13 +1917,78 @@ fn main() {
     }
 
     fn new_manager(download_dir: &Path) -> ExtractJobManager {
+        new_manager_with_state_file(download_dir, &download_dir.join("extract_jobs_state.json"))
+    }
+
+    fn new_manager_with_state_file(download_dir: &Path, state_file: &Path) -> ExtractJobManager {
         let stub = stub_ytdlp_path();
         ExtractJobManager::new_with_binaries(
             download_dir.to_path_buf(),
             stub.clone(),
             stub,
             Arc::new(|| {}),
+            state_file.to_path_buf(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_completed_job_persists_across_a_reload() {
+        let dir = tempfile_dir();
+        let state_file = dir.join("state.json");
+        let manager = new_manager_with_state_file(&dir, &state_file);
+
+        let id = manager.probe("stub://no-height-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| j.status == ExtractStatus::Completed).await;
+
+        let reloaded = new_manager_with_state_file(&dir, &state_file);
+        let reloaded_info = reloaded.list().into_iter().find(|j| j.id == id);
+        assert!(reloaded_info.is_some(), "completed job vanished after a reload");
+        let reloaded_info = reloaded_info.unwrap();
+        assert_eq!(reloaded_info.status, ExtractStatus::Completed);
+        assert_eq!(reloaded_info.final_path, info.final_path);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_job_still_in_progress_when_saved_is_marked_failed_on_reload() {
+        let dir = tempfile_dir();
+        let state_file = dir.join("state.json");
+        let manager = new_manager_with_state_file(&dir, &state_file);
+
+        let id = manager.probe("stub://format-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingFormatChoice).await;
+
+        // No live subprocess, and no cached probe JSON (`ExtractionCache`
+        // is deliberately in-memory-only), can survive a restart -- a
+        // reloaded non-terminal job must surface as a clean failure, never
+        // stay stuck in a status nothing will ever move out of again.
+        let reloaded = new_manager_with_state_file(&dir, &state_file);
+        let reloaded_info = reloaded
+            .list()
+            .into_iter()
+            .find(|j| j.id == id)
+            .expect("in-progress job vanished after a reload instead of surfacing as failed");
+        assert_eq!(reloaded_info.status, ExtractStatus::Failed);
+        assert!(reloaded_info.error.is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn remove_persists_the_removal_across_a_reload() {
+        let dir = tempfile_dir();
+        let state_file = dir.join("state.json");
+        let manager = new_manager_with_state_file(&dir, &state_file);
+
+        let id = manager.probe("stub://no-height-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::Completed).await;
+        manager.remove(&id).unwrap();
+
+        let reloaded = new_manager_with_state_file(&dir, &state_file);
+        assert!(reloaded.list().into_iter().all(|j| j.id != id));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
