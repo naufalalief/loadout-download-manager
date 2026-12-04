@@ -27,6 +27,12 @@ const addErrorEl = document.getElementById("add-error");
 
 const theadEl = document.getElementById("thead");
 const selectAllCheckboxEl = document.getElementById("select-all-checkbox");
+const sortHeaderNameEl = document.getElementById("sort-name");
+const sortHeaderStatusEl = document.getElementById("sort-status");
+const sortHeaderDateEl = document.getElementById("sort-date");
+const sortArrowNameEl = document.getElementById("sort-arrow-name");
+const sortArrowStatusEl = document.getElementById("sort-arrow-status");
+const sortArrowDateEl = document.getElementById("sort-arrow-date");
 
 const settingsDownloadDirEl = document.getElementById("settings-download-dir");
 const settingsBrowseDownloadDirEl = document.getElementById("settings-browse-download-dir");
@@ -160,7 +166,10 @@ function formatDateAdded(createdAtUnixSeconds) {
   const date = new Date(createdAtUnixSeconds * 1000);
   const now = new Date();
   if (date.toDateString() === now.toDateString()) return "Today";
-  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  // `en-GB` forces day-month-year order ("3 Dec 2026") regardless of the
+  // system's own locale -- the year matters here since two entries a year
+  // apart can otherwise land on the same day-and-month.
+  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
 
 // Leading icon for the Status cell -- only these three statuses get one.
@@ -318,6 +327,10 @@ selectAllCheckboxEl.addEventListener("change", () => {
   }
   updateSelectionCount();
 });
+
+sortHeaderNameEl.addEventListener("click", () => setSortColumn("name"));
+sortHeaderStatusEl.addEventListener("click", () => setSortColumn("status"));
+sortHeaderDateEl.addEventListener("click", () => setSortColumn("date"));
 
 // Removes every checked item in one action. Deliberately does not call
 // the existing single-item `removeItem()` (which prompts per item) --
@@ -931,14 +944,14 @@ function updateRow(els, item) {
   // back to Downloading): it gets unchecked and dropped from the
   // selection the moment that happens, so bulk remove never cancels a
   // live transfer.
-  const isTerminal = (isExtract ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
+  const isTerminal = isTerminalItem(item);
   els.checkbox.disabled = !isTerminal;
   if (!isTerminal && els.checkbox.checked) {
     els.checkbox.checked = false;
     selectedIds.delete(els.rowId);
     updateSelectionCount();
   }
-  const nameText = isExtract ? item.title || item.source_url : item.filename;
+  const nameText = itemName(item);
   if (els.cName.textContent !== nameText) {
     els.cName.textContent = nameText;
     els.cName.title = nameText;
@@ -1077,6 +1090,93 @@ function buildActionLink(els, action) {
 let lastDownloads = [];
 let lastExtractJobs = [];
 
+// Which column the list is currently sorted by, and which direction --
+// clicking a header's `.sortable` span changes these (see the click
+// handlers set up alongside `refreshList` below). Starts on "date"
+// ascending (oldest first), matching the app's default view before any
+// header has been clicked.
+let sortColumn = "date";
+let sortDirection = "asc";
+
+// Both kinds' terminal-status arrays happen to hold the exact same three
+// values; that's what lets `STATUS_SORT_PRIORITY` below be a single list
+// instead of one per kind.
+const STATUS_SORT_PRIORITY = ["Completed", "Failed", "Canceled"];
+
+function itemName(item) {
+  return item.kind === "extract" ? item.title || item.source_url : item.filename;
+}
+
+function isTerminalItem(item) {
+  return (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
+}
+
+// Where a status falls in the fixed "Completed -> Failed -> Canceled"
+// order the Status column sorts by; every other (still-active/queued)
+// status shares one group after those three, in no particular order
+// within it.
+function statusSortRank(status) {
+  const index = STATUS_SORT_PRIORITY.indexOf(status);
+  return index === -1 ? STATUS_SORT_PRIORITY.length : index;
+}
+
+// Orders the merged `items` list for display, per `sortColumn`/
+// `sortDirection`. For "name"/"date" (but not "status", which has its own
+// fixed order below), a still-active/queued item always sorts before a
+// terminal one regardless of direction, so what's in progress stays easy
+// to spot at the top.
+function compareItems(a, b) {
+  if (sortColumn !== "status") {
+    const aTerminal = isTerminalItem(a);
+    const bTerminal = isTerminalItem(b);
+    if (aTerminal !== bTerminal) return aTerminal ? 1 : -1;
+  }
+
+  if (sortColumn === "name") {
+    const cmp = itemName(a).localeCompare(itemName(b), undefined, { sensitivity: "base" });
+    return sortDirection === "asc" ? cmp : -cmp;
+  }
+  if (sortColumn === "status") {
+    return statusSortRank(a.status) - statusSortRank(b.status);
+  }
+  // "date"
+  const cmp = a.created_at - b.created_at;
+  return sortDirection === "asc" ? cmp : -cmp;
+}
+
+// Activates `column` as the current sort (clicking its header). Clicking
+// the already-active "name"/"date" column reverses its direction; "status"
+// has one fixed order (see `statusSortRank`), so clicking it again is a
+// no-op once it's already active. Clicking a different column always
+// starts it at "asc".
+function setSortColumn(column) {
+  if (sortColumn === column) {
+    if (column !== "status") sortDirection = sortDirection === "asc" ? "desc" : "asc";
+  } else {
+    sortColumn = column;
+    sortDirection = "asc";
+  }
+  updateSortIndicators();
+  refreshList();
+}
+
+// Shows a small arrow on whichever header is the active sort column --
+// up/down for "name"/"date", a fixed up-arrow for "status" (it has no
+// direction to show).
+function updateSortIndicators() {
+  for (const [column, arrowEl] of [
+    ["name", sortArrowNameEl],
+    ["status", sortArrowStatusEl],
+    ["date", sortArrowDateEl],
+  ]) {
+    if (column !== sortColumn) {
+      arrowEl.textContent = "";
+    } else {
+      arrowEl.textContent = column === "status" || sortDirection === "asc" ? "▲" : "▼";
+    }
+  }
+}
+
 // Whether the very first `refreshList()` call (the app's initial load,
 // which can include items that were already Downloading/Completed/Failed
 // from a previous session) has finished. `handleStatusTransition` uses
@@ -1111,6 +1211,7 @@ async function refreshList() {
     ...downloads.map((download) => ({ ...download, kind: "http" })),
     ...extractJobs.map((job) => ({ ...job, kind: "extract" })),
   ];
+  items.sort(compareItems);
 
   const isEmpty = items.length === 0;
   emptyStateEl.classList.toggle("hidden", !isEmpty);
@@ -1771,6 +1872,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refreshList();
 });
 
+updateSortIndicators();
 refreshList();
 setInterval(() => {
   if (!document.hidden) refreshList();

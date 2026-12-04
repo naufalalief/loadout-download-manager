@@ -37,7 +37,10 @@ input, textarea { user-select: text; }
 .thead .c-size { width: 60px; flex-shrink: 0; text-align: right; }
 .thead .c-progress { width: clamp(140px, 20vw, 340px); flex-shrink: 0; }
 .thead .c-status { width: 84px; flex-shrink: 0; }
-.thead .c-date { width: 72px; flex-shrink: 0; text-align: right; }
+.thead .c-date { width: 92px; flex-shrink: 0; text-align: right; }
+.thead .sortable { cursor: pointer; user-select: none; }
+.thead .sortable:hover { color: var(--text); }
+.thead .sort-arrow { display: inline-block; width: 1em; font-size: 9px; margin-left: 2px; }
 
 /* Table body / rows */
 .tbody { flex: 1; overflow: auto; }
@@ -59,7 +62,7 @@ input, textarea { user-select: text; }
 .trow .c-progress .bar .fill { height: 100%; background: var(--accent); border-radius: 3px; }
 .trow .c-progress .pct { font-size: 11px; color: var(--text-muted); width: 32px; text-align: right; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .trow .c-status { width: 84px; flex-shrink: 0; display: flex; align-items: center; gap: 5px; color: var(--text-muted); white-space: nowrap; }
-.trow .c-date { width: 72px; flex-shrink: 0; text-align: right; color: var(--text-muted); white-space: nowrap; }
+.trow .c-date { width: 92px; flex-shrink: 0; text-align: right; color: var(--text-muted); white-space: nowrap; }
 .trow .c-status svg { flex-shrink: 0; display: block; }
 .trow .c-status.failed { color: var(--danger); }
 .trow .c-status.choose { color: var(--accent); cursor: pointer; }
