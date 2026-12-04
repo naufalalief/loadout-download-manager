@@ -1761,5 +1761,17 @@ renderIconInto(selectModeIconEl, selectModeIcon);
 renderIconInto(addbarIconEl, appIcon);
 renderIconInto(emptyStateIconEl, appIcon);
 
+// Closing the window only hides it (`main.rs`'s `CloseRequested` handler
+// keeps the app alive in the tray), so without this the poll loop below
+// would keep running -- an IPC round trip plus a full list re-render every
+// second -- forever, for a window nobody can see. Downloads themselves
+// keep progressing in the backend regardless; this only pauses the UI
+// refresh, and catches up immediately once the window is shown again.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshList();
+});
+
 refreshList();
-setInterval(refreshList, POLL_INTERVAL_MS);
+setInterval(() => {
+  if (!document.hidden) refreshList();
+}, POLL_INTERVAL_MS);
