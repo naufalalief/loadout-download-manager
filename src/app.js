@@ -677,7 +677,7 @@ function actionsForDownload(download) {
 function actionsForExtract(job) {
   const id = job.id;
   const actions = [];
-  if (job.status === "AwaitingFormatChoice") {
+  if (job.status === "AwaitingFormatChoice" || job.status === "AwaitingPlaylistSelection") {
     actions.push({ kind: "unfold", label: "Choose", primary: true });
   }
   if (EXTRACT_CANCELABLE_STATUSES.includes(job.status)) {
