@@ -41,6 +41,7 @@ const settingsSpeedLimitEl = document.getElementById("settings-speed-limit");
 const settingStartChimeEl = document.getElementById("setting-start-chime");
 const settingDownloadChimeEl = document.getElementById("setting-download-chime");
 const settingAutoRetryEl = document.getElementById("setting-auto-retry");
+const settingShowNotificationsEl = document.getElementById("setting-show-notifications");
 const settingStartAtLoginEl = document.getElementById("setting-start-at-login");
 const settingsErrorEl = document.getElementById("settings-error");
 const checkYtdlpUpdateBtn = document.getElementById("check-ytdlp-update-btn");
@@ -259,6 +260,13 @@ const EXTRACT_BADGE = {
 // the click, and would wipe a half-typed speed limit.
 const rowsById = new Map();
 
+// Last known status per row, keyed by `rowIdFor`'s id -- independent of
+// `rowsById`/the DOM so `handleStatusTransition` (chimes, desktop
+// notifications, history writes, auto-retry) still sees every status
+// transition while the window is hidden in the tray, when the DOM rows
+// themselves are never created (see `refreshList` below).
+const lastStatusByRowId = new Map();
+
 // Bulk-removal "Select" mode: off by default so the ledger stays as
 // uncluttered as it is today, and entered only via the addbar's
 // `#selectmodebtn` toggle. `selectedIds` holds `rowIdFor`'s ids, the same
@@ -440,7 +448,6 @@ function createRow(item) {
     actionsKey: null,
     statusKey: null,
     currentItem: null,
-    lastStatus: undefined,
   };
 
   checkbox.addEventListener("click", (event) => event.stopPropagation());
@@ -1186,8 +1193,8 @@ function updateSortIndicators() {
 // (queued and already Downloading by the time its very first poll sees
 // it -- `QueueManager::add` schedules synchronously) or anything handed
 // off by the browser extension would never earn a start chime or a
-// history write on its own first sighting, since `els.lastStatus` starts
-// `undefined` exactly the same way a pre-existing row's does.
+// history write on its own first sighting, since `lastStatusByRowId` starts
+// with no entry for it, exactly the same way a pre-existing row's does.
 let initialLoadDone = false;
 
 async function refreshList() {
@@ -1213,6 +1220,18 @@ async function refreshList() {
   ];
   items.sort(compareItems);
 
+  // Chimes, desktop notifications, history writes, and auto-retry must
+  // keep firing even while the window is hidden in the tray -- downloads
+  // keep progressing in the backend regardless of whether anyone's
+  // watching. Only the DOM work below (the expensive part the idle-polling
+  // perf fix targets) is worth skipping while hidden.
+  for (const item of items) {
+    handleStatusTransition(rowIdFor(item), item);
+  }
+  initialLoadDone = true;
+
+  if (document.hidden) return;
+
   const isEmpty = items.length === 0;
   emptyStateEl.classList.toggle("hidden", !isEmpty);
   queueListEl.classList.toggle("hidden", isEmpty);
@@ -1228,7 +1247,6 @@ async function refreshList() {
       rowsById.set(rowId, els);
     }
     updateRow(els, item);
-    handleStatusTransition(rowId, els, item);
 
     // Keep DOM order matching the backend's order, moving a row only if
     // it's actually out of place (moving detaches it, which would also
@@ -1250,10 +1268,10 @@ async function refreshList() {
       els.unfold.remove();
       openUnfoldIds.delete(id);
       rowsById.delete(id);
+      lastStatusByRowId.delete(id);
     }
   }
 
-  initialLoadDone = true;
   updateStatusBar(items);
   updateSelectionCount();
 }
@@ -1329,10 +1347,15 @@ addFormEl.addEventListener("submit", async (event) => {
 // Cached copy of the persisted settings, kept in sync by every place that
 // loads or saves them (the Settings page's open handler and its save), so
 // `handleStatusTransition` below can check `download_chime`/
-// `auto_retry_failed` on every poll without an `invoke` round-trip per row
-// per poll. Defaults match `SettingsDto::default()` until the real startup
-// fetch (below) resolves.
-let currentSettings = { download_chime: true, auto_retry_failed: false, start_at_login: true };
+// `auto_retry_failed`/`show_notifications` on every poll without an
+// `invoke` round-trip per row per poll. Defaults match
+// `SettingsDto::default()` until the real startup fetch (below) resolves.
+let currentSettings = {
+  download_chime: true,
+  auto_retry_failed: false,
+  start_at_login: true,
+  show_notifications: true,
+};
 invoke("get_settings")
   .then((settings) => {
     currentSettings = settings;
@@ -1413,6 +1436,20 @@ function playFailChime() {
   );
 }
 
+// Shows a native OS notification (a real Windows toast, via the
+// `tauri-plugin-notification`-overridden `Notification` constructor --
+// see `main.rs`), gated on the same setting the Settings page's "Desktop
+// notifications" toggle controls. Permission is always pre-granted on
+// Windows desktop, so no `requestPermission()` dance is needed.
+function notify(title, body) {
+  if (!currentSettings.show_notifications) return;
+  try {
+    new Notification(title, { body });
+  } catch (err) {
+    console.error("notification failed:", err);
+  }
+}
+
 // Reacts to a row's status actually CHANGING since the last poll -- never
 // to its current value alone, so a job that was already Completed/Failed
 // before the app's first poll finished never fires a chime, history write,
@@ -1420,9 +1457,9 @@ function playFailChime() {
 // `initialLoadDone` above) still fires for a row's first sighting when
 // that sighting happens after the initial load, since that's a real
 // transition this app simply hadn't polled yet.
-function handleStatusTransition(rowId, els, item) {
-  const previousStatus = els.lastStatus;
-  els.lastStatus = item.status;
+function handleStatusTransition(rowId, item) {
+  const previousStatus = lastStatusByRowId.get(rowId) ?? null;
+  lastStatusByRowId.set(rowId, item.status);
   const justChanged = previousStatus !== item.status && (previousStatus != null || initialLoadDone);
 
   if (justChanged && item.status === "Downloading" && currentSettings.start_chime) {
@@ -1432,6 +1469,7 @@ function handleStatusTransition(rowId, els, item) {
     if (currentSettings.download_chime) {
       playFinishChime();
     }
+    notify("Download complete", itemName(item));
     const url = item.kind === "extract" ? item.source_url : item.url;
     const destPath = item.kind === "extract" ? item.final_path : item.dest_path;
     if (url && destPath) {
@@ -1440,8 +1478,11 @@ function handleStatusTransition(rowId, els, item) {
       );
     }
   }
-  if (justChanged && item.status === "Failed" && currentSettings.download_chime) {
-    playFailChime();
+  if (justChanged && item.status === "Failed") {
+    if (currentSettings.download_chime) {
+      playFailChime();
+    }
+    notify("Download failed", item.error || itemName(item));
   }
 
   if (item.status !== "Failed") {
@@ -1679,6 +1720,7 @@ shedBtn.addEventListener("click", async () => {
     setSwitch(settingDownloadChimeEl, settings.download_chime);
     setSwitch(settingAutoRetryEl, settings.auto_retry_failed);
     setSwitch(settingStartAtLoginEl, settings.start_at_login);
+    setSwitch(settingShowNotificationsEl, settings.show_notifications);
     showPage(settingsPageEl);
     await refreshPairedProfiles();
     const remaining = await invoke("pairing_mode_remaining_seconds");
@@ -1732,6 +1774,12 @@ settingAutoRetryEl.addEventListener("click", async () => {
   const next = !isSwitchOn(settingAutoRetryEl);
   setSwitch(settingAutoRetryEl, next);
   if (!(await saveSettings({ auto_retry_failed: next }))) setSwitch(settingAutoRetryEl, !next);
+});
+
+settingShowNotificationsEl.addEventListener("click", async () => {
+  const next = !isSwitchOn(settingShowNotificationsEl);
+  setSwitch(settingShowNotificationsEl, next);
+  if (!(await saveSettings({ show_notifications: next }))) setSwitch(settingShowNotificationsEl, !next);
 });
 
 // Downloads-at-once and the default speed limit commit on blur or Enter
@@ -1863,17 +1911,18 @@ renderIconInto(addbarIconEl, appIcon);
 renderIconInto(emptyStateIconEl, appIcon);
 
 // Closing the window only hides it (`main.rs`'s `CloseRequested` handler
-// keeps the app alive in the tray), so without this the poll loop below
-// would keep running -- an IPC round trip plus a full list re-render every
-// second -- forever, for a window nobody can see. Downloads themselves
-// keep progressing in the backend regardless; this only pauses the UI
-// refresh, and catches up immediately once the window is shown again.
+// keeps the app alive in the tray). `refreshList` itself skips its DOM
+// work -- an IPC round trip's worth of rendering every second, for a
+// window nobody can see -- while hidden, but still detects status
+// transitions every tick (so chimes/desktop notifications/history still
+// fire while minimized to tray, since downloads keep progressing in the
+// backend regardless). This listener just snaps the DOM straight back up
+// the instant the window is shown again, instead of waiting for the next
+// 1-second tick.
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refreshList();
 });
 
 updateSortIndicators();
 refreshList();
-setInterval(() => {
-  if (!document.hidden) refreshList();
-}, POLL_INTERVAL_MS);
+setInterval(refreshList, POLL_INTERVAL_MS);

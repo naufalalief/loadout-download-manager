@@ -63,6 +63,12 @@ pub struct SettingsDto {
     /// `main.rs` applies whatever was last persisted on every startup.
     #[serde(default = "default_true")]
     pub start_at_login: bool,
+    /// Whether a native OS notification (Windows toast) is shown when a
+    /// download/extract job reaches `Completed`/`Failed` (frontend-only
+    /// effect, same mechanism as `download_chime`: `src/app.js` checks this
+    /// on each poll).
+    #[serde(default = "default_true")]
+    pub show_notifications: bool,
 }
 
 // `#[serde(default)]`'s field-level form (used for `auto_retry_failed`
@@ -89,6 +95,7 @@ impl Default for SettingsDto {
             auto_retry_failed: false,
             start_chime: false,
             start_at_login: true,
+            show_notifications: true,
         }
     }
 }

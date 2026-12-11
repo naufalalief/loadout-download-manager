@@ -31,6 +31,7 @@ sha2 = "0.10"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-dialog = "2.8.4"
+tauri-plugin-notification = "2.8.1"
 
 # Pinned to the exact version tauri 2.12.5 itself depends on (see its
 # Cargo.toml) -- the COM types `main.rs` calls back into (via
