@@ -95,6 +95,21 @@ function formatBytes(bytes) {
   return `${value.toFixed(precision)} ${units[unitIndex]}`;
 }
 
+// `h:mm:ss` (or `m:ss` under an hour) for a playlist entry's duration, shown
+// next to its title in `makePlaylistPicker`'s checklist. `null` (duration
+// not reported by yt-dlp's flat-playlist probe) shows nothing at all --
+// callers skip appending this rather than render an empty/placeholder span.
+function formatDuration(seconds) {
+  if (seconds == null) return null;
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const paddedSecs = String(secs).padStart(2, "0");
+  if (hours > 0) return `${hours}:${String(minutes).padStart(2, "0")}:${paddedSecs}`;
+  return `${minutes}:${paddedSecs}`;
+}
+
 function progressPercent(download) {
   if (!download.total_bytes) return null;
   const pct = (download.downloaded_bytes / download.total_bytes) * 100;
@@ -248,6 +263,7 @@ const DOWNLOAD_BADGE = {
 const EXTRACT_BADGE = {
   Probing: "Fetching info",
   Downloading: "Downloading",
+  AwaitingPlaylistSelection: "Choose videos",
   AwaitingFormatChoice: "Choose a quality",
   Completed: "Completed",
   Failed: "Failed",
@@ -388,9 +404,11 @@ document.getElementById("selection-cancel-btn").addEventListener("click", () => 
 
 // Extract-job rows are kept in `rowsById` alongside HTTP download rows,
 // keyed by this prefixed id so a yt-dlp job's uuid can never collide with
-// an HTTP download's.
+// an HTTP download's. A confirmed playlist/channel group gets its own
+// `g:` prefix for the same reason -- its id is a `PlaylistGroupInfo.id`,
+// which lives in its own namespace from both download and extract-job ids.
 function rowIdFor(item) {
-  return item.kind === "extract" ? `x:${item.id}` : item.id;
+  return item.kind === "group" ? `g:${item.id}` : item.kind === "extract" ? `x:${item.id}` : item.id;
 }
 
 function makeCell(className) {
@@ -584,7 +602,33 @@ async function removeItem(item) {
   await invoke(removeCmd, { id: item.id });
 }
 
+// Same "delete the finished file(s) too?" confirm flow as `removeItem`
+// (including its dismiss-must-abort fix), but for a whole playlist/channel
+// group at once -- calls `remove_playlist_group`/
+// `remove_playlist_group_and_delete_files` instead of the single-item
+// commands. Only reachable once every member is terminal (see
+// `actionsForGroup`/`buildGroupUnfoldContent`), same as a single item's own
+// Remove.
+async function removeGroup(group) {
+  const anyCompleted = group.members.some((m) => m.status === "Completed");
+  if (anyCompleted) {
+    const deleteFiles = await confirmModal({
+      message: `Delete the downloaded file(s) too? ("${group.title}")`,
+      confirmLabel: "Delete files",
+      cancelLabel: "Keep files",
+      danger: true,
+    });
+    if (deleteFiles === null) return;
+    if (deleteFiles) {
+      await invoke("remove_playlist_group_and_delete_files", { id: group.id });
+      return;
+    }
+  }
+  await invoke("remove_playlist_group", { id: group.id });
+}
+
 function actionsFor(item) {
+  if (item.kind === "group") return actionsForGroup(item);
   return item.kind === "extract" ? actionsForExtract(item) : actionsForDownload(item);
 }
 
@@ -644,6 +688,28 @@ function actionsForExtract(job) {
   }
   if (EXTRACT_TERMINAL_STATUSES.includes(job.status)) {
     actions.push({ kind: "invoke", label: "Remove", onClick: () => removeItem(job) });
+  }
+  return actions;
+}
+
+// A group's hover actions: "Cancel all" while any member still has a live
+// subprocess or is otherwise cancelable, "Remove" once every member is
+// terminal (same terminality check `isTerminalItem` uses for a group).
+// Never Retry -- a group itself doesn't fail, only individual members do,
+// and those are retried from their own inline button in the unfold (see
+// `makeGroupMemberRow`).
+function actionsForGroup(group) {
+  const actions = [];
+  if (group.members.some((m) => EXTRACT_CANCELABLE_STATUSES.includes(m.status))) {
+    actions.push({
+      kind: "invoke",
+      label: "Cancel all",
+      onClick: () => invoke("cancel_playlist_group", { id: group.id }),
+      danger: true,
+    });
+  }
+  if (isTerminalItem(group)) {
+    actions.push({ kind: "invoke", label: "Remove", onClick: () => removeGroup(group) });
   }
   return actions;
 }
@@ -860,14 +926,218 @@ function makeQualityPicker(job) {
   return [title, ...opts];
 }
 
+// The fixed quality ladder offered for a bulk playlist/channel download --
+// unlike a single video's own probed `formats`, this never varies per job:
+// a sibling video in the same playlist can lack the exact label another
+// sibling has (see `ExtractJobInfo.group_format`'s own doc comment), so the
+// choice is made once, up front, against this canonical list rather than
+// any one entry's own probe result.
+const PLAYLIST_QUALITY_LADDER = ["2160p", "1440p", "1080p", "720p", "480p", "360p", "Audio (MP3)"];
+
+// The playlist/channel selection checklist, shown while an extract job sits
+// in `AwaitingPlaylistSelection` (see `buildUnfoldContent` below). Mirrors
+// `makeQualityPicker`'s title + `.uf-opt`-styled structure, but adds: a
+// "Select all" checkbox, one checkbox row per `job.playlist_entries`, a
+// quality `<select>` (the canonical ladder above), and a submit button
+// disabled until at least one entry is checked. Confirming calls
+// `choose_playlist_selection` with the checked entries' ids and the chosen
+// quality label, then closes the unfold and refreshes, same as every other
+// unfold action that calls `invoke`.
+function makePlaylistPicker(job) {
+  const rowId = rowIdFor(job);
+
+  const title = document.createElement("div");
+  title.className = "uf-title";
+  title.textContent = "Choose videos";
+
+  const selectAllRow = document.createElement("label");
+  selectAllRow.className = "uf-check uf-check-all";
+  const selectAllCheckbox = document.createElement("input");
+  selectAllCheckbox.type = "checkbox";
+  const selectAllLabel = document.createElement("span");
+  selectAllLabel.textContent = "Select all";
+  selectAllRow.append(selectAllCheckbox, selectAllLabel);
+
+  const entryCheckboxes = [];
+  const entryRows = job.playlist_entries.map((entry) => {
+    const row = document.createElement("label");
+    row.className = "uf-check";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = entry.id;
+    const label = document.createElement("span");
+    label.textContent = entry.title;
+    row.append(checkbox, label);
+    const durationText = formatDuration(entry.duration_seconds);
+    if (durationText != null) {
+      const duration = document.createElement("span");
+      duration.className = "uf-size";
+      duration.textContent = durationText;
+      row.appendChild(duration);
+    }
+    entryCheckboxes.push(checkbox);
+    return row;
+  });
+
+  const list = document.createElement("div");
+  list.className = "uf-checklist";
+  list.append(...entryRows);
+
+  const form = document.createElement("div");
+  form.className = "uf-form";
+  const select = document.createElement("select");
+  for (const label of PLAYLIST_QUALITY_LADDER) {
+    const option = document.createElement("option");
+    option.value = label;
+    option.textContent = label;
+    select.appendChild(option);
+  }
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "button";
+  form.append(select, submitBtn);
+
+  function updateSubmitState() {
+    const checkedCount = entryCheckboxes.filter((checkbox) => checkbox.checked).length;
+    submitBtn.disabled = checkedCount === 0;
+    submitBtn.textContent = `Download ${checkedCount} selected`;
+    selectAllCheckbox.checked = checkedCount > 0 && checkedCount === entryCheckboxes.length;
+    selectAllCheckbox.indeterminate = checkedCount > 0 && checkedCount < entryCheckboxes.length;
+  }
+  updateSubmitState();
+
+  for (const checkbox of entryCheckboxes) {
+    checkbox.addEventListener("change", updateSubmitState);
+  }
+  selectAllCheckbox.addEventListener("change", () => {
+    for (const checkbox of entryCheckboxes) checkbox.checked = selectAllCheckbox.checked;
+    updateSubmitState();
+  });
+
+  let busy = false;
+  submitBtn.addEventListener("click", async () => {
+    if (busy) return;
+    const selectedEntryIds = entryCheckboxes.filter((checkbox) => checkbox.checked).map((checkbox) => checkbox.value);
+    if (!selectedEntryIds.length) return;
+    busy = true;
+    submitBtn.disabled = true;
+    try {
+      await invoke("choose_playlist_selection", {
+        id: job.id,
+        selectedEntryIds,
+        qualityLabel: select.value,
+      });
+      closeUnfold(rowId);
+      await refreshList();
+    } catch (err) {
+      console.error("choose_playlist_selection failed:", err);
+    } finally {
+      busy = false;
+      updateSubmitState();
+    }
+  });
+
+  return [title, selectAllRow, list, form];
+}
+
+// One group member, rendered compactly inside the group's unfold: its name,
+// a small status label (failed ones get the same `.failed` red treatment
+// as an ordinary row), and whatever of Cancel/Retry/Remove is valid for its
+// own status right now -- reusing `actionsForExtract`'s own per-status
+// conditions rather than duplicating them, just rendered as small inline
+// buttons instead of full `.uf-opt` rows. A member never offers "Choose"
+// (the `unfold`-kind entry `actionsForExtract` only returns for
+// `AwaitingFormatChoice`): a group member's quality is fixed at selection
+// time (`group_format`) and it never reaches that status, but the filter
+// below is kept anyway as a defensive guard, since an inline button here
+// has no row of its own for an `unfold` action to open.
+function makeGroupMemberRow(member) {
+  const row = document.createElement("div");
+  row.className = "uf-member";
+
+  const name = document.createElement("span");
+  name.className = "uf-member-name";
+  name.textContent = itemName(member);
+  name.title = name.textContent;
+
+  const status = document.createElement("span");
+  status.className = member.status === "Failed" ? "uf-member-status failed" : "uf-member-status";
+  status.textContent = EXTRACT_BADGE[member.status] ?? member.status;
+
+  row.append(name, status);
+
+  for (const action of actionsForExtract(member)) {
+    if (action.kind !== "invoke") continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = action.danger ? "uf-member-btn danger" : "uf-member-btn";
+    btn.textContent = action.label;
+    let busy = false;
+    btn.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      if (busy) return;
+      busy = true;
+      try {
+        await action.onClick();
+        await refreshList();
+      } catch (err) {
+        console.error(`${action.label} failed:`, err);
+      } finally {
+        busy = false;
+      }
+    });
+    row.appendChild(btn);
+  }
+
+  return row;
+}
+
+// A confirmed group's unfold: each member compactly (see
+// `makeGroupMemberRow`), then a divider and the two group-level actions --
+// "Cancel all" (while any member is still cancelable) and "Remove" (once
+// every member is terminal) -- rendered the normal `.uf-opt` way via the
+// same `makeUnfoldOption` every right-click entry uses.
+function buildGroupUnfoldContent(group) {
+  const content = group.members.map(makeGroupMemberRow);
+
+  const rowId = rowIdFor(group);
+  const groupActions = [];
+  if (group.members.some((m) => EXTRACT_CANCELABLE_STATUSES.includes(m.status))) {
+    groupActions.push({
+      label: "Cancel all",
+      icon: "cancel",
+      danger: true,
+      onClick: () => invoke("cancel_playlist_group", { id: group.id }),
+    });
+  }
+  if (isTerminalItem(group)) {
+    groupActions.push({ label: "Remove", icon: "remove", onClick: () => removeGroup(group) });
+  }
+  if (groupActions.length) {
+    content.push(makeUnfoldDivider());
+    content.push(...groupActions.map((entry) => makeUnfoldOption(rowId, entry)));
+  }
+  return content;
+}
+
 // Everything a row's unfold shows, for its current item:
+//  - a confirmed playlist/channel group: each member plus the group-level
+//    actions (see `buildGroupUnfoldContent`);
+//  - an extract job awaiting a playlist/channel selection: the selection
+//    checklist first, then (after a divider) the usual right-click entries;
 //  - an extract job awaiting a format choice: the quality picker first,
 //    then (after a divider) the usual right-click entries;
 //  - otherwise: the error line (Failed only), the speed-limit option
 //    (downloads with today's `limitable` rule: every status except
 //    Completed/Canceled), then the usual right-click entries.
 function buildUnfoldContent(item) {
+  if (item.kind === "group") return buildGroupUnfoldContent(item);
+
   const menuItems = contextMenuItemsFor(item);
+
+  if (item.kind === "extract" && item.status === "AwaitingPlaylistSelection") {
+    const picker = makePlaylistPicker(item);
+    return menuItems.length ? [...picker, makeUnfoldDivider(), ...menuItems] : picker;
+  }
 
   if (item.kind === "extract" && item.status === "AwaitingFormatChoice") {
     const picker = makeQualityPicker(item);
@@ -953,14 +1223,92 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "F5" || (mod && key === "r") || (mod && key === "u")) event.preventDefault();
 });
 
+// A group's Status cell text: `{ label, isError }`. "Downloading" while any
+// member is still probing or transferring, else a failure breakdown if any
+// member ended Failed, else "Completed" -- there's no partial-success word,
+// since once nothing is still running every member is either Completed or
+// Failed/Canceled and the breakdown already says exactly how many of each.
+function groupStatusSummary(group) {
+  if (group.members.some((m) => m.status === "Probing" || m.status === "Downloading")) {
+    return { label: "Downloading", isError: false };
+  }
+  const failed = group.members.filter((m) => m.status === "Failed").length;
+  if (failed > 0) {
+    return { label: `${group.members.length - failed}/${group.members.length} done, ${failed} failed`, isError: true };
+  }
+  return { label: "Completed", isError: false };
+}
+
+// A group's Progress/Size cells reuse the exact same single-item cell code
+// (`updateProgressCell`/`sizeCellText`) by feeding it a synthetic item shape
+// built from the aggregate across members whose own `total_bytes` is
+// already known (a member still `Probing` hasn't reported one yet, and
+// mixing a running total with an unknown one would understate it) --
+// `downloaded_bytes` summed the same way, `total_bytes` only if at least
+// one member actually contributed one. `status` is a plain "Downloading"/
+// "Completed" (never the group's own real per-member statuses), just
+// enough for `updateProgressCell`'s own `downloading` check and the live
+// per-row speed sample it keeps on `els`.
+function groupAggregateItem(group) {
+  const downloading = group.members.some((m) => m.status === "Probing" || m.status === "Downloading");
+  let downloadedBytes = 0;
+  let totalBytes = 0;
+  let anyTotalKnown = false;
+  for (const member of group.members) {
+    if (member.total_bytes == null) continue;
+    anyTotalKnown = true;
+    downloadedBytes += member.downloaded_bytes ?? 0;
+    totalBytes += member.total_bytes;
+  }
+  return {
+    status: downloading ? "Downloading" : "Completed",
+    downloaded_bytes: downloadedBytes,
+    total_bytes: anyTotalKnown ? totalBytes : null,
+  };
+}
+
+// A group row's Status cell: like `updateStatusCell`'s `.choose` treatment
+// for an AwaitingFormatChoice job (clickable, chevron, opens the unfold),
+// but always clickable -- a confirmed group's unfold always has something
+// to show (its members), never gated on one specific status -- and its
+// word/color come from `groupStatusSummary` rather than a fixed badge map.
+function updateGroupStatusCell(els, group) {
+  const summary = groupStatusSummary(group);
+  const statusKey = `${summary.label}|${summary.isError}`;
+  if (els.statusKey === statusKey) return;
+  els.statusKey = statusKey;
+
+  els.cStatus.classList.toggle("failed", summary.isError);
+  els.cStatus.classList.add("choose");
+  els.cStatus.innerHTML = "";
+  const wordEl = document.createElement("span");
+  wordEl.textContent = summary.label;
+  els.cStatus.appendChild(wordEl);
+  els.cStatus.insertAdjacentHTML("beforeend", CHOOSE_CHEVRON_MARKUP);
+  els.cStatus.onclick = () => toggleUnfold(els.rowId);
+}
+
+// A confirmed group's row: Size/Progress reuse the single-item cell code
+// against the aggregate (`groupAggregateItem`), Status comes from
+// `groupStatusSummary` (via `updateGroupStatusCell`), and the hover actions
+// come from `actionsForGroup` -- rebuilt only when the summary label
+// changes, same "only rebuild on an actual change" rule `updateActions`
+// already follows for a download/extract row.
+function updateGroupRow(els, group) {
+  const aggregate = groupAggregateItem(group);
+  const sizeText = sizeCellText(aggregate);
+  if (els.cSize.textContent !== sizeText) els.cSize.textContent = sizeText;
+  updateProgressCell(els, aggregate);
+  updateGroupStatusCell(els, group);
+  updateActions(els, group, groupStatusSummary(group).label);
+}
+
 function updateRow(els, item) {
   // Kept fresh on every poll so the row's `contextmenu`/`dblclick`
   // listeners (bound once, in `createRow`) always act on current data --
   // status, `dest_path`/`final_path`, `url`/`source_url` -- not whatever
   // the row happened to show when it was first created.
   els.currentItem = item;
-
-  const isExtract = item.kind === "extract";
 
   // A row can only be selected/removed in bulk while it's in a terminal
   // status -- the same rule the single-row hover actions already follow
@@ -983,15 +1331,23 @@ function updateRow(els, item) {
     els.cName.title = nameText;
   }
 
-  const sizeText = sizeCellText(item);
-  if (els.cSize.textContent !== sizeText) els.cSize.textContent = sizeText;
-
   const dateText = formatDateAdded(item.created_at);
   if (els.cDate.textContent !== dateText) els.cDate.textContent = dateText;
 
+  // A group has no `total_bytes`/`downloaded_bytes`/`status` of its own
+  // (see `PlaylistGroupInfo`) -- its Size/Progress/Status/actions cells are
+  // all built from its `members` instead, by `updateGroupRow`.
+  if (item.kind === "group") {
+    updateGroupRow(els, item);
+    return;
+  }
+
+  const sizeText = sizeCellText(item);
+  if (els.cSize.textContent !== sizeText) els.cSize.textContent = sizeText;
+
   updateProgressCell(els, item);
 
-  if (isExtract) {
+  if (item.kind === "extract") {
     updateExtractRow(els, item);
   } else {
     updateDownloadRow(els, item);
@@ -1115,6 +1471,7 @@ function buildActionLink(els, action) {
 // deleting every one of its rows for a single missed poll.
 let lastDownloads = [];
 let lastExtractJobs = [];
+let lastGroups = [];
 
 // Which column the list is currently sorted by, and which direction --
 // clicking a header's `.sortable` span changes these (see the click
@@ -1130,10 +1487,12 @@ let sortDirection = "asc";
 const STATUS_SORT_PRIORITY = ["Completed", "Failed", "Canceled"];
 
 function itemName(item) {
+  if (item.kind === "group") return item.title;
   return item.kind === "extract" ? item.title || item.source_url : item.filename;
 }
 
 function isTerminalItem(item) {
+  if (item.kind === "group") return item.members.every((m) => EXTRACT_TERMINAL_STATUSES.includes(m.status));
   return (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
 }
 
@@ -1233,9 +1592,26 @@ async function refreshList() {
     console.error("Failed to list extract jobs:", err);
   }
 
+  let groups = lastGroups;
+  try {
+    groups = (await invoke("list_playlist_groups")) || [];
+    lastGroups = groups;
+  } catch (err) {
+    console.error("Failed to list playlist groups:", err);
+  }
+
+  // A confirmed group's own members never appear as their own top-level
+  // row -- only inside the group's row (see `updateGroupRow`) and its
+  // unfold (`buildGroupUnfoldContent`) -- so they're excluded here by their
+  // `group_id` rather than merged in flat alongside ordinary extract jobs.
   const items = [
     ...downloads.map((download) => ({ ...download, kind: "http" })),
-    ...extractJobs.map((job) => ({ ...job, kind: "extract" })),
+    ...extractJobs.filter((job) => !job.group_id).map((job) => ({ ...job, kind: "extract" })),
+    ...groups.map((group) => ({
+      ...group,
+      kind: "group",
+      members: extractJobs.filter((job) => job.group_id === group.id),
+    })),
   ];
   items.sort(compareItems);
 
