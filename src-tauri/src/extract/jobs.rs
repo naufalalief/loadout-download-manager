@@ -21,6 +21,7 @@ use crate::download::queue::now_unix;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExtractStatus {
     Probing,
+    AwaitingPlaylistSelection,
     AwaitingFormatChoice,
     Downloading,
     Completed,
@@ -36,6 +37,17 @@ pub struct ExtractFormatOption {
     pub is_audio: bool,
 }
 
+/// One shallow entry from a playlist/channel probe (yt-dlp's
+/// `--flat-playlist` result), listed for the user to pick from while the
+/// job sits in `AwaitingPlaylistSelection`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistEntry {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub duration_seconds: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractJobInfo {
     pub id: String,
@@ -43,6 +55,10 @@ pub struct ExtractJobInfo {
     pub title: String,
     pub status: ExtractStatus,
     pub formats: Vec<ExtractFormatOption>,
+    /// Shallow entry list for a playlist/channel source, set only while
+    /// `status` is `AwaitingPlaylistSelection`.
+    #[serde(default)]
+    pub playlist_entries: Vec<PlaylistEntry>,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub error: Option<String>,
@@ -261,6 +277,7 @@ impl ExtractJobManager {
                 title: String::new(),
                 status: ExtractStatus::Probing,
                 formats: Vec::new(),
+                playlist_entries: Vec::new(),
                 downloaded_bytes: 0,
                 total_bytes: None,
                 error: None,
@@ -735,6 +752,11 @@ impl Inner {
             }
         };
 
+        if json.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
+            self.land_in_awaiting_playlist_selection(&id, &json);
+            return;
+        }
+
         // yt-dlp's `generic` extractor (used for any page it has no
         // dedicated extractor for -- pixeldrain, gofile, mediafire, most
         // file-hosting pages `smart_add` reaches) often reports the bare
@@ -817,6 +839,63 @@ impl Inner {
                 job.title = title;
                 job.formats = formats;
                 job.status = ExtractStatus::AwaitingFormatChoice;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.persist_jobs();
+        }
+    }
+
+    /// Parks a playlist/channel probe in `AwaitingPlaylistSelection` with
+    /// its shallow entry list. Entries missing an `id` or `url` are skipped
+    /// (same skip-incomplete rule `extract_formats` applies to formats
+    /// missing `height`). An empty result fails the job instead.
+    fn land_in_awaiting_playlist_selection(&self, id: &str, json: &Value) {
+        let playlist_entries: Vec<PlaylistEntry> = json
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let entry_id = entry.get("id").and_then(|v| v.as_str())?;
+                        let url = entry.get("url").and_then(|v| v.as_str())?;
+                        Some(PlaylistEntry {
+                            id: entry_id.to_string(),
+                            title: entry
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            url: url.to_string(),
+                            duration_seconds: entry.get("duration").and_then(|v| v.as_f64()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if playlist_entries.is_empty() {
+            self.fail(id, "Playlist has no downloadable entries");
+            return;
+        }
+
+        let changed = {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(job) = jobs.get_mut(id)
+                && job.status != ExtractStatus::Canceled
+            {
+                job.title = json
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| job.source_url.clone());
+                job.playlist_entries = playlist_entries;
+                job.status = ExtractStatus::AwaitingPlaylistSelection;
                 true
             } else {
                 false
@@ -1701,9 +1780,10 @@ fn main() {
             return;
         } else if url.contains("flat-playlist") {
             // Shaped like a real `--flat-playlist` result: a list of
-            // entries, no top-level `formats` array at all.
+            // entries, no top-level `formats` array at all. The third entry
+            // has no `url`, so it proves incomplete entries get skipped.
             println!(
-                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a"}},{{"id":"b"}}]}}"#,
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"https://stub.test/a"}},{{"id":"b","title":"Video B","url":"https://stub.test/b"}},{{"id":"c","title":"No URL"}}]}}"#,
                 url = url
             );
             return;
@@ -2581,24 +2661,39 @@ fn main() {
     }
 
     #[tokio::test]
-    async fn probe_of_a_flat_playlist_shaped_url_fails_cleanly() {
+    async fn probe_of_a_flat_playlist_shaped_url_lands_in_awaiting_playlist_selection() {
         let dir = tempfile_dir();
         let manager = new_manager(&dir);
 
-        // The stub's `flat-playlist` branch returns a JSON document
-        // shaped like a real `--flat-playlist` result for a
-        // playlist/channel/feed-style URL: a list of entries, no
-        // top-level `formats` array. This must end the job `Failed`
-        // (via the existing empty-formats check), never stuck
-        // `Probing` and never panicking.
         let id = manager.probe("stub://flat-playlist-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        assert_eq!(info.playlist_entries.len(), 2); // "c" (no url) is skipped
+        assert_eq!(info.playlist_entries[0].id, "a");
+        assert_eq!(info.playlist_entries[0].title, "Video A");
+        assert_eq!(info.playlist_entries[0].url, "https://stub.test/a");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_video_with_a_list_param_still_downloads_only_that_video() {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+
+        // A `watch?v=X&list=Y` URL is a single video (`--no-playlist`
+        // keeps yt-dlp from expanding the list), so it must still get the
+        // normal two-format probe, never the playlist branch.
+        let id = manager.probe("stub://watch?v=X&list=Y".to_string(), HashMap::new());
         let info = wait_for(&manager, &id, |j| {
-            matches!(j.status, ExtractStatus::Failed | ExtractStatus::AwaitingFormatChoice)
+            matches!(
+                j.status,
+                ExtractStatus::AwaitingFormatChoice | ExtractStatus::AwaitingPlaylistSelection | ExtractStatus::Failed
+            )
         })
         .await;
 
-        assert_eq!(info.status, ExtractStatus::Failed);
-        assert!(info.error.is_some());
+        assert_eq!(info.status, ExtractStatus::AwaitingFormatChoice);
+        assert!(info.playlist_entries.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }
