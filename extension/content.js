@@ -18,6 +18,7 @@
   const MIN_DURATION_SECONDS = 3;
   const HIDE_DELAY_MS = 200;
   const LOCATION_POLL_MS = 1000;
+  const PLAYLIST_BUTTON_LABEL = 'Download playlist';
 
   /**
    * All <video> elements on the page that are plausible "real" videos
@@ -529,6 +530,153 @@
     }, 1500);
   }
 
+  // --- Playlist button ----------------------------------------------------
+  //
+  // A static button shown on YouTube playlist listing pages. Unlike the
+  // overlay above it isn't tied to any <video> (a listing page has none to
+  // hover), so it's created/removed purely from the page's URL shape by
+  // syncPlaylistButton(), which rescan() calls on every navigation signal.
+  // Its click sends the same extractVideo message the overlay does; the
+  // backend tells "single video" from "playlist" by the URL alone.
+
+  let playlistHost = null;
+  let playlistButton = null;
+  let playlistLabel = null;
+
+  function isPlaylistPage() {
+    return window.location.pathname === '/playlist';
+  }
+
+  function ensurePlaylistButton() {
+    if (playlistHost) {
+      return;
+    }
+
+    const host = document.createElement('div');
+    host.style.position = 'fixed';
+    host.style.bottom = '24px';
+    host.style.right = '24px';
+    host.style.zIndex = '2147483647';
+
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = `
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        height: 36px;
+        padding: 0 14px;
+        border: none;
+        border-radius: 18px;
+        background: #0067c0;
+        color: #fff;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 2px rgba(255, 255, 255, 0.9);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, sans-serif;
+        font-size: 13px;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .pill:disabled {
+        opacity: 0.65;
+        cursor: default;
+      }
+      .sprite {
+        flex-shrink: 0;
+        display: block;
+        fill: none;
+        stroke: #fff;
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+    `;
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'pill';
+
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('class', 'sprite');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.innerHTML = APP_ICON_MARKUP;
+
+    const label = document.createElement('span');
+    label.textContent = PLAYLIST_BUTTON_LABEL;
+
+    button.appendChild(svg);
+    button.appendChild(label);
+    button.addEventListener('click', onPlaylistButtonClick);
+
+    shadow.appendChild(style);
+    shadow.appendChild(button);
+
+    (document.documentElement || document.body).appendChild(host);
+
+    playlistHost = host;
+    playlistButton = button;
+    playlistLabel = label;
+  }
+
+  function removePlaylistButton() {
+    if (playlistHost) {
+      playlistHost.remove();
+    }
+    playlistHost = null;
+    playlistButton = null;
+    playlistLabel = null;
+  }
+
+  /**
+   * Shows the playlist button while the page is a playlist listing and
+   * removes it otherwise. Idempotent, so rescan() can call it freely.
+   */
+  function syncPlaylistButton() {
+    if (isPlaylistPage()) {
+      ensurePlaylistButton();
+    } else {
+      removePlaylistButton();
+    }
+  }
+
+  /**
+   * Same click flow as onButtonClick(): the page URL is read fresh here,
+   * at click time, and the result drives the same Sending… / Sent / Failed
+   * label feedback.
+   */
+  async function onPlaylistButtonClick() {
+    const pageUrl = window.location.href;
+
+    playlistButton.disabled = true;
+    playlistLabel.textContent = 'Sending…';
+
+    let result;
+    try {
+      result = await chrome.runtime.sendMessage({ type: 'extractVideo', pageUrl });
+    } catch (err) {
+      // Extension context gone (e.g. reloaded) or no listener -- treat as
+      // a plain failure, never throw out of a click handler.
+      result = { ok: false };
+    }
+
+    if (!playlistLabel) {
+      // The button was removed (navigated away) while the message was in
+      // flight -- nothing left to update.
+      return;
+    }
+    playlistLabel.textContent = result && result.ok ? 'Sent' : 'Failed';
+    setTimeout(() => {
+      if (playlistLabel && (playlistLabel.textContent === 'Sent' || playlistLabel.textContent === 'Failed')) {
+        playlistButton.disabled = false;
+        playlistLabel.textContent = PLAYLIST_BUTTON_LABEL;
+      }
+    }, 1500);
+  }
+
   // --- Tracking / rescan ------------------------------------------------
   //
   // Same reconciliation spirit as src/app.js's refreshList(): recompute
@@ -558,6 +706,8 @@
   }
 
   function rescan() {
+    syncPlaylistButton();
+
     let candidates;
     try {
       candidates = new Set(findCandidateVideos());
