@@ -131,6 +131,10 @@ fn main() {
         // Backs the Settings panel's download-folder "Change" button
         // (`commands::pick_download_folder`).
         .plugin(tauri_plugin_dialog::init())
+        // Backs the frontend's `new Notification(...)` calls (overridden by
+        // this plugin's injected script to show a real Windows toast
+        // instead of a webview-only notification) in `handleStatusTransition`.
+        .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             tray::build_tray(app.handle())?;
 
