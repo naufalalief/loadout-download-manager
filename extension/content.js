@@ -649,10 +649,18 @@
    * label feedback.
    */
   async function onPlaylistButtonClick() {
+    // Capture THIS click's button and label as locals. The module-level
+    // playlistButton/playlistLabel are reassigned whenever the button is
+    // removed and re-created, so after the await below they may point at a
+    // different, newer button. Writes go only to these locals, guarded by
+    // isConnected: a button whose host was removed is detached, so a stale
+    // callback bails out instead of touching a replacement button.
+    const button = playlistButton;
+    const label = playlistLabel;
     const pageUrl = window.location.href;
 
-    playlistButton.disabled = true;
-    playlistLabel.textContent = 'Sending…';
+    button.disabled = true;
+    label.textContent = 'Sending…';
 
     let result;
     try {
@@ -663,16 +671,19 @@
       result = { ok: false };
     }
 
-    if (!playlistLabel) {
-      // The button was removed (navigated away) while the message was in
-      // flight -- nothing left to update.
+    if (!button.isConnected) {
+      // Navigated away (button removed) while the message was in flight --
+      // this button is gone, so there is nothing left to update.
       return;
     }
-    playlistLabel.textContent = result && result.ok ? 'Sent' : 'Failed';
+    label.textContent = result && result.ok ? 'Sent' : 'Failed';
     setTimeout(() => {
-      if (playlistLabel && (playlistLabel.textContent === 'Sent' || playlistLabel.textContent === 'Failed')) {
-        playlistButton.disabled = false;
-        playlistLabel.textContent = PLAYLIST_BUTTON_LABEL;
+      if (!button.isConnected) {
+        return;
+      }
+      if (label.textContent === 'Sent' || label.textContent === 'Failed') {
+        button.disabled = false;
+        label.textContent = PLAYLIST_BUTTON_LABEL;
       }
     }, 1500);
   }
