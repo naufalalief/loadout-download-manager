@@ -1038,6 +1038,14 @@ impl Inner {
                     && job.status != ExtractStatus::Canceled
                 {
                     job.title = title;
+                    // Mirrors the single-format fast path right below --
+                    // this member is going straight to downloading, same
+                    // as that branch, so it needs the same status/byte
+                    // seeding (otherwise it stays stuck looking like it's
+                    // still `Probing` for its entire download).
+                    job.status = ExtractStatus::Downloading;
+                    job.total_bytes = fmt.size_bytes;
+                    job.downloaded_bytes = 0;
                     true
                 } else {
                     false
@@ -3121,6 +3129,25 @@ fn main() {
     }
 
     #[tokio::test]
+    async fn a_group_members_probe_success_sets_downloading_status_before_completing() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+        // A single `/slow` entry, so its 10s download window gives this
+        // test a real chance to observe `Downloading` rather than racing
+        // straight past it to `Completed`.
+        let id = manager.probe("stub://flat-playlist-cancel-group-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        manager.choose_playlist_selection(&id, &["a".to_string()], "720p").unwrap();
+
+        let member_id = manager.list_groups()[0].member_ids[0].clone();
+        let info = wait_for(&manager, &member_id, |j| j.status == ExtractStatus::Downloading).await;
+        assert_eq!(info.status, ExtractStatus::Downloading);
+
+        // Clean up without waiting out the full 10s sleep.
+        manager.cancel(&member_id);
+        wait_for(&manager, &member_id, |j| j.status == ExtractStatus::Canceled).await;
+    }
+
+    #[tokio::test]
     async fn a_video_with_a_list_param_still_downloads_only_that_video() {
         let dir = tempfile_dir();
         let manager = new_manager(&dir);
@@ -3497,25 +3524,8 @@ fn main() {
 
         let member_ids = manager.list_groups()[0].member_ids.clone();
         assert_eq!(member_ids.len(), 2);
-
-        // Give the stubs' `/slow` subprocesses a moment to actually be
-        // spawned and mid-sleep before canceling -- a group member never
-        // surfaces as `Downloading` (it skips straight from `Probing` to
-        // `Completed`/`Failed`/`Canceled`, same as
-        // `a_group_members_probe_success_skips_awaiting_format_choice_and_downloads_at_the_chosen_quality`
-        // proves), so "still running" here is "still non-terminal", not a
-        // specific status value.
-        tokio::time::sleep(Duration::from_millis(500)).await;
         for member_id in &member_ids {
-            let info = manager.list().into_iter().find(|j| &j.id == member_id).unwrap();
-            assert!(
-                !matches!(
-                    info.status,
-                    ExtractStatus::Completed | ExtractStatus::Failed | ExtractStatus::Canceled
-                ),
-                "member should still be running 500ms into its 10s /slow download, got {:?}",
-                info.status
-            );
+            wait_for(&manager, member_id, |j| j.status == ExtractStatus::Downloading).await;
         }
 
         manager.cancel_group(&id);
@@ -3561,20 +3571,7 @@ fn main() {
             .clone();
 
         wait_for(&manager, &fast_id, |j| j.status == ExtractStatus::Completed).await;
-
-        // Same caveat as `cancel_group_kills_every_still_running_members_subprocess`:
-        // a group member never surfaces as `Downloading`, so confirm the
-        // slow member is still non-terminal rather than waiting for a
-        // specific status value.
-        let slow_info_before = manager.list().into_iter().find(|j| j.id == slow_id).unwrap();
-        assert!(
-            !matches!(
-                slow_info_before.status,
-                ExtractStatus::Completed | ExtractStatus::Failed | ExtractStatus::Canceled
-            ),
-            "slow member should still be running, got {:?}",
-            slow_info_before.status
-        );
+        wait_for(&manager, &slow_id, |j| j.status == ExtractStatus::Downloading).await;
 
         manager.remove_group(&id).unwrap();
 
@@ -3583,15 +3580,8 @@ fn main() {
             .list()
             .into_iter()
             .find(|j| j.id == slow_id)
-            .expect("still-running member must not be removed");
-        assert!(
-            !matches!(
-                slow_info.status,
-                ExtractStatus::Completed | ExtractStatus::Failed | ExtractStatus::Canceled
-            ),
-            "still-running member's status must be untouched by remove_group(), got {:?}",
-            slow_info.status
-        );
+            .expect("still-downloading member must not be removed");
+        assert_eq!(slow_info.status, ExtractStatus::Downloading);
 
         let groups = manager.list_groups();
         assert_eq!(groups.len(), 1);
