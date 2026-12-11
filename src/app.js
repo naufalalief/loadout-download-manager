@@ -926,23 +926,28 @@ function makeQualityPicker(job) {
   return [title, ...opts];
 }
 
-// The fixed quality ladder offered for a bulk playlist/channel download --
-// unlike a single video's own probed `formats`, this never varies per job:
-// a sibling video in the same playlist can lack the exact label another
-// sibling has (see `ExtractJobInfo.group_format`'s own doc comment), so the
-// choice is made once, up front, against this canonical list rather than
-// any one entry's own probe result.
+// The fallback quality ladder for `makePlaylistPicker`'s dropdown, used
+// only when the backend's own extra probe of the playlist/channel's first
+// entry (see `land_in_awaiting_playlist_selection`) came back empty --
+// `makePlaylistPicker` otherwise offers that entry's real probed formats,
+// so the choice reflects what this particular source actually has instead
+// of pretending every rung here exists for it. A sibling video in the same
+// playlist can still lack the exact label this chose (see
+// `ExtractJobInfo.group_format`'s own doc comment) -- that mismatch is
+// handled per-member, not by this list.
 const PLAYLIST_QUALITY_LADDER = ["2160p", "1440p", "1080p", "720p", "480p", "360p", "Audio (MP3)"];
 
 // The playlist/channel selection checklist, shown while an extract job sits
 // in `AwaitingPlaylistSelection` (see `buildUnfoldContent` below). Mirrors
 // `makeQualityPicker`'s title + `.uf-opt`-styled structure, but adds: a
 // "Select all" checkbox, one checkbox row per `job.playlist_entries`, a
-// quality `<select>` (the canonical ladder above), and a submit button
-// disabled until at least one entry is checked. Confirming calls
-// `choose_playlist_selection` with the checked entries' ids and the chosen
-// quality label, then closes the unfold and refreshes, same as every other
-// unfold action that calls `invoke`.
+// quality `<select>` (the first entry's real probed formats when the
+// backend found any, else the fixed `PLAYLIST_QUALITY_LADDER` fallback --
+// see its own doc comment), and a submit button disabled until at least
+// one entry is checked. Confirming calls `choose_playlist_selection` with
+// the checked entries' ids and the chosen quality label, then closes the
+// unfold and refreshes, same as every other unfold action that calls
+// `invoke`.
 function makePlaylistPicker(job) {
   const rowId = rowIdFor(job);
 
@@ -986,10 +991,24 @@ function makePlaylistPicker(job) {
   const form = document.createElement("div");
   form.className = "uf-form";
   const select = document.createElement("select");
-  for (const label of PLAYLIST_QUALITY_LADDER) {
+  // `job.formats` holds the real probed formats for the playlist/
+  // channel's first entry (see `land_in_awaiting_playlist_selection`'s own
+  // extra probe), so the dropdown offers what's actually available for
+  // this source instead of pretending every rung of the fixed canonical
+  // ladder exists for it. Falls back to that ladder only when the
+  // backend's extra probe came back empty (network hiccup, yt-dlp error,
+  // ...) -- its own defined fallback case. Either way, each option's
+  // `value` is still a plain label (`"<height>p"`/`"Audio (MP3)"`) that
+  // `choose_playlist_selection`'s `qualityLabel` already expects -- this
+  // only changes what's offered, never how the choice is submitted.
+  const offeredFormats = job.formats.length
+    ? job.formats
+    : PLAYLIST_QUALITY_LADDER.map((label) => ({ label, size_bytes: null }));
+  for (const format of offeredFormats) {
     const option = document.createElement("option");
-    option.value = label;
-    option.textContent = label;
+    option.value = format.label;
+    option.textContent =
+      format.size_bytes != null ? `${format.label} (~${formatBytes(format.size_bytes)})` : format.label;
     select.appendChild(option);
   }
   const submitBtn = document.createElement("button");
@@ -1389,13 +1408,16 @@ function updateProgressCell(els, item) {
 
 // Status cell: the plain status word, with a leading icon for Completed/
 // Failed/Paused. An AwaitingFormatChoice row's cell becomes clickable
-// (`.choose` + chevron) and opens the quality picker. Rebuilt only when the
-// status changes. The raw error text never shows here -- only in the unfold.
+// (`.choose` + chevron) and opens the quality picker -- same for
+// AwaitingPlaylistSelection, which opens the selection checklist instead.
+// Rebuilt only when the status changes. The raw error text never shows
+// here -- only in the unfold.
 function updateStatusCell(els, item, word) {
   if (els.statusKey === item.status) return;
   els.statusKey = item.status;
 
-  const choose = item.kind === "extract" && item.status === "AwaitingFormatChoice";
+  const choose =
+    item.kind === "extract" && (item.status === "AwaitingFormatChoice" || item.status === "AwaitingPlaylistSelection");
   els.cStatus.classList.toggle("failed", item.status === "Failed");
   els.cStatus.classList.toggle("choose", choose);
   els.cStatus.innerHTML = statusIconMarkup(item.status);
