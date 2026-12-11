@@ -48,6 +48,21 @@ pub struct PlaylistEntry {
     pub duration_seconds: Option<f64>,
 }
 
+/// A confirmed playlist/channel selection: the group's own id (the same id
+/// the originating `AwaitingPlaylistSelection` job had -- see
+/// `ExtractJobManager::choose_playlist_selection`), its title, and the ids
+/// of the per-video `ExtractJobInfo`s it owns (each of those jobs points
+/// back here via its own `group_id`). Not itself a job -- it never has a
+/// `status`, `formats`, or any of the other per-job fields; it exists only
+/// so the frontend can group and label a playlist's member rows together.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistGroupInfo {
+    pub id: String,
+    pub title: String,
+    pub member_ids: Vec<String>,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractJobInfo {
     pub id: String,
@@ -69,6 +84,18 @@ pub struct ExtractJobInfo {
     pub final_path: Option<String>,
     /// Unix seconds when this job was created (probe started).
     pub created_at: i64,
+    /// The id of the `PlaylistGroupInfo` this job is a member of, set only
+    /// for a job created by `choose_playlist_selection` -- `None` for an
+    /// ordinary (non-playlist) job.
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// The quality a group member must download at, chosen once for the
+    /// whole group at `choose_playlist_selection` time -- set only
+    /// alongside `group_id`. Never built from matching labels against this
+    /// job's own probed `formats` (a sibling video can lack the exact
+    /// label another sibling has); see `run_probe`'s group-member branch.
+    #[serde(default)]
+    pub group_format: Option<ExtractFormatOption>,
 }
 
 /// In-memory-only side channel holding exactly what's needed to (re-)run a
@@ -133,8 +160,15 @@ struct Inner {
     /// `persist_jobs` -- see that method's doc comment.
     jobs: Mutex<HashMap<String, ExtractJobInfo>>,
 
-    /// Where `jobs` is persisted -- a flat JSON file loaded once at
-    /// construction and rewritten on every status change, same
+    /// Confirmed playlist/channel selections, keyed by the group's own id
+    /// (the id the originating `AwaitingPlaylistSelection` job had --
+    /// see `ExtractJobManager::choose_playlist_selection`). Persisted
+    /// alongside `jobs` in the same `state_file`, not a second file --
+    /// see `ExtractState`.
+    groups: Mutex<HashMap<String, PlaylistGroupInfo>>,
+
+    /// Where `jobs`/`groups` are persisted -- a flat JSON file loaded once
+    /// at construction and rewritten on every status change, same
     /// convention as `QueueManager`'s own `state_file`/`persistence`
     /// module.
     state_file: PathBuf,
@@ -226,7 +260,8 @@ impl ExtractJobManager {
         // in-memory-only, see `ExtractionCache`) -- surfaced as a clean
         // `Failed` entry rather than either resuming into a broken state
         // or silently vanishing.
-        let mut jobs = load_extract_jobs(&state_file);
+        let loaded = load_extract_jobs(&state_file);
+        let mut jobs = loaded.jobs;
         for job in jobs.values_mut() {
             if !matches!(
                 job.status,
@@ -242,6 +277,7 @@ impl ExtractJobManager {
             binaries,
             on_new_job: Mutex::new(on_new_job),
             jobs: Mutex::new(jobs),
+            groups: Mutex::new(loaded.groups),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
             state_file,
@@ -283,6 +319,8 @@ impl ExtractJobManager {
                 error: None,
                 final_path: None,
                 created_at: now_unix(),
+                group_id: None,
+                group_format: None,
             },
         );
         self.inner.persist_jobs();
@@ -359,6 +397,134 @@ impl ExtractJobManager {
             .spawn_download(id.to_string(), probe_json, headers, format_selector, is_audio);
 
         Ok(())
+    }
+
+    /// Confirms a playlist/channel selection: turns the
+    /// `AwaitingPlaylistSelection` job at `id` into one `PlaylistGroupInfo`
+    /// (kept at the same id -- the group "is" what that id now names) plus
+    /// one fresh `ExtractJobInfo` per id in `selected_entry_ids`, each
+    /// starting at `Probing` and carrying `quality_label`'s resolved
+    /// format selector as its own `group_format`, so it skips
+    /// `AwaitingFormatChoice` once its own probe succeeds -- see
+    /// `run_probe`'s group-member branch.
+    pub fn choose_playlist_selection(
+        &self,
+        id: &str,
+        selected_entry_ids: &[String],
+        quality_label: &str,
+    ) -> Result<(), String> {
+        {
+            let jobs = self.inner.jobs.lock().unwrap();
+            let job = jobs
+                .get(id)
+                .ok_or_else(|| format!("no extract job with id '{id}'"))?;
+            if job.status != ExtractStatus::AwaitingPlaylistSelection {
+                return Err(format!(
+                    "extract job '{id}' is not awaiting a playlist selection"
+                ));
+            }
+        }
+
+        let (format_selector, is_audio) = format_selector_for_quality_label(quality_label)
+            .ok_or_else(|| format!("unknown quality label '{quality_label}'"))?;
+
+        if selected_entry_ids.is_empty() {
+            return Err("at least one playlist entry must be selected".to_string());
+        }
+
+        let (title, selected_entries) = {
+            let jobs = self.inner.jobs.lock().unwrap();
+            let job = jobs
+                .get(id)
+                .ok_or_else(|| format!("no extract job with id '{id}'"))?;
+            let mut selected_entries = Vec::with_capacity(selected_entry_ids.len());
+            for entry_id in selected_entry_ids {
+                let entry = job
+                    .playlist_entries
+                    .iter()
+                    .find(|e| &e.id == entry_id)
+                    .ok_or_else(|| {
+                        format!("playlist entry '{entry_id}' is not part of extract job '{id}'")
+                    })?;
+                selected_entries.push(entry.clone());
+            }
+            (job.title.clone(), selected_entries)
+        };
+
+        // The same headers every member will probe with -- captured now,
+        // before the original job's own cache entry is dropped below.
+        let captured_headers = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|entry| entry.headers.clone())
+            .unwrap_or_default();
+
+        // The original probing job is gone -- `id` now names a group
+        // instead (see `list_groups`/`PlaylistGroupInfo`).
+        self.inner.jobs.lock().unwrap().remove(id);
+        self.inner.cache.lock().unwrap().remove(id);
+
+        let mut member_ids = Vec::with_capacity(selected_entries.len());
+        for entry in selected_entries {
+            let member_id = Uuid::new_v4().to_string();
+            self.inner.jobs.lock().unwrap().insert(
+                member_id.clone(),
+                ExtractJobInfo {
+                    id: member_id.clone(),
+                    source_url: entry.url.clone(),
+                    title: entry.title.clone(),
+                    status: ExtractStatus::Probing,
+                    formats: Vec::new(),
+                    playlist_entries: Vec::new(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    error: None,
+                    final_path: None,
+                    created_at: now_unix(),
+                    group_id: Some(id.to_string()),
+                    group_format: Some(ExtractFormatOption {
+                        label: quality_label.to_string(),
+                        format_selector: format_selector.clone(),
+                        size_bytes: None,
+                        is_audio,
+                    }),
+                },
+            );
+            self.inner.cache.lock().unwrap().insert(
+                member_id.clone(),
+                ExtractionCache {
+                    source_url: entry.url.clone(),
+                    headers: captured_headers.clone(),
+                    probe_json: None,
+                },
+            );
+            self.inner
+                .spawn_probe(member_id.clone(), entry.url.clone(), captured_headers.clone());
+            member_ids.push(member_id);
+        }
+
+        self.inner.groups.lock().unwrap().insert(
+            id.to_string(),
+            PlaylistGroupInfo {
+                id: id.to_string(),
+                title,
+                member_ids,
+                created_at: now_unix(),
+            },
+        );
+
+        self.inner.persist_jobs();
+
+        Ok(())
+    }
+
+    /// Returns a snapshot of every tracked playlist/channel group (see
+    /// [`Self::choose_playlist_selection`]).
+    pub fn list_groups(&self) -> Vec<PlaylistGroupInfo> {
+        self.inner.groups.lock().unwrap().values().cloned().collect()
     }
 
     /// Changes where a finished extraction lands, effective immediately --
@@ -542,15 +708,18 @@ impl Inner {
         });
     }
 
-    /// Writes every tracked job to `state_file` -- called after any
-    /// status change (never from the high-frequency progress-byte update
-    /// in `run_download`'s stdout loop, which stays in-memory-only until
-    /// the job's next real status change, same convention as
-    /// `QueueManager::update_in_memory`). The `jobs` lock is held only to
-    /// clone the snapshot, never during the file I/O.
+    /// Writes every tracked job and playlist group to `state_file` --
+    /// called after any status change (never from the high-frequency
+    /// progress-byte update in `run_download`'s stdout loop, which stays
+    /// in-memory-only until the job's next real status change, same
+    /// convention as `QueueManager::update_in_memory`). The `jobs`/`groups`
+    /// locks are held only to clone the snapshot, never during the file
+    /// I/O.
     fn persist_jobs(&self) {
-        let snapshot = self.jobs.lock().unwrap().clone();
-        if let Err(e) = save_extract_jobs(&self.state_file, &snapshot) {
+        let jobs = self.jobs.lock().unwrap().clone();
+        let groups = self.groups.lock().unwrap().clone();
+        let state = ExtractState { jobs, groups };
+        if let Err(e) = save_extract_jobs(&self.state_file, &state) {
             eprintln!("extract job manager: failed to save state: {e}");
         }
     }
@@ -754,6 +923,54 @@ impl Inner {
 
         if json.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
             self.land_in_awaiting_playlist_selection(&id, &json);
+            return;
+        }
+
+        // A playlist-group member (`group_format` set by
+        // `choose_playlist_selection`) never stops at
+        // `AwaitingFormatChoice` -- its quality was already chosen once
+        // for the whole group, from the group's own shallow entry list,
+        // not from matching labels against this job's own probed
+        // `formats` (a sibling video can lack the exact height another
+        // offers). Skip `extract_formats` entirely and go straight to
+        // downloading at that quality.
+        let group_format = self.jobs.lock().unwrap().get(&id).and_then(|j| j.group_format.clone());
+        if let Some(fmt) = group_format {
+            let title = json
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| source_url.clone());
+
+            let probe_json = stdout_str.into_owned();
+
+            // Cached *before* `spawn_download` runs, same ordering as the
+            // normal path -- see that branch's own comment for why.
+            if let Some(entry) = self.cache.lock().unwrap().get_mut(&id) {
+                entry.probe_json = Some(probe_json.clone());
+            }
+
+            let changed = {
+                let mut jobs = self.jobs.lock().unwrap();
+                if let Some(job) = jobs.get_mut(&id)
+                    && job.status != ExtractStatus::Canceled
+                {
+                    job.title = title;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.persist_jobs();
+            }
+
+            if self.is_canceled(&id) {
+                return;
+            }
+
+            self.spawn_download(id, probe_json, headers, fmt.format_selector.clone(), fmt.is_audio);
             return;
         }
 
@@ -1543,18 +1760,52 @@ fn parse_size(s: &str) -> Option<u64> {
     Some((number * multiplier) as u64)
 }
 
-/// Writes `jobs` to `path` as JSON -- same atomic tmp-file-then-rename
+/// Builds the `-f` format selector (and whether the result is audio-only)
+/// for a group's chosen quality label -- the same label shape
+/// `extract_formats` builds for `AwaitingFormatChoice`'s own per-job
+/// `ExtractFormatOption::label` ("720p", "Audio (MP3)", ...), but resolved
+/// generically here instead of matched against any particular job's own
+/// probed formats: a group's quality choice is made once, against the
+/// group's own shallow playlist entries, before any member has even
+/// started probing, so there is no single job's `formats` list yet to
+/// match a label against (and, even once each member has probed, one
+/// sibling could lack the exact height another offers). `None` for a
+/// label this can't resolve (an unknown string, or a `"NNNp"`-shaped label
+/// whose number doesn't parse).
+fn format_selector_for_quality_label(label: &str) -> Option<(String, bool)> {
+    if label == "Audio (MP3)" {
+        return Some(("bestaudio/best".to_string(), true));
+    }
+    let height: u64 = label.strip_suffix('p')?.parse().ok()?;
+    Some((format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]"), false))
+}
+
+/// The one state file's top-level shape: every tracked job plus every
+/// confirmed playlist/channel selection, kept together in a single file
+/// per the design doc's "Decided" section (not a second file for groups).
+///
+/// A file written before this task's own change is a bare
+/// `HashMap<String, ExtractJobInfo>` JSON object, not this wrapper --
+/// `load_extract_jobs` stays backward-compatible with that older shape;
+/// see its own doc comment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ExtractState {
+    jobs: HashMap<String, ExtractJobInfo>,
+    groups: HashMap<String, PlaylistGroupInfo>,
+}
+
+/// Writes `state` to `path` as JSON -- same atomic tmp-file-then-rename
 /// approach as `download::persistence::save_state`, so a crash or a
 /// concurrent reader only ever observes a complete previous or new state,
 /// never a half-written file.
-fn save_extract_jobs(path: &Path, jobs: &HashMap<String, ExtractJobInfo>) -> std::io::Result<()> {
+fn save_extract_jobs(path: &Path, state: &ExtractState) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
 
-    let json = serde_json::to_string_pretty(jobs)
+    let json = serde_json::to_string_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let mut tmp_os = path.as_os_str().to_os_string();
@@ -1571,15 +1822,36 @@ fn save_extract_jobs(path: &Path, jobs: &HashMap<String, ExtractJobInfo>) -> std
     std::fs::rename(&tmp, path)
 }
 
-/// Reads `path`'s persisted jobs, falling back to an empty map if the file
-/// doesn't exist yet or fails to parse -- same "no usable prior state ==
-/// fresh start" convention `download::persistence::load_state`/
+/// Reads `path`'s persisted state, falling back to an empty state if the
+/// file doesn't exist yet or fails to parse -- same "no usable prior
+/// state == fresh start" convention `download::persistence::load_state`/
 /// `SettingsStore::load` use.
-fn load_extract_jobs(path: &Path) -> HashMap<String, ExtractJobInfo> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
-        .unwrap_or_default()
+///
+/// Stays backward-compatible with a file written before this task's own
+/// change, which has no `groups` key at all -- it's a bare
+/// `HashMap<String, ExtractJobInfo>` JSON object, not the `ExtractState`
+/// wrapper. Tried first as the current `ExtractState` shape; if that
+/// fails, tried as that older bare-map shape (wrapped into an
+/// `ExtractState` with empty `groups`) so every existing user's job
+/// history survives the upgrade; only if both fail does this fall back to
+/// an empty state.
+fn load_extract_jobs(path: &Path) -> ExtractState {
+    let Some(contents) = std::fs::read_to_string(path).ok() else {
+        return ExtractState::default();
+    };
+
+    if let Ok(state) = serde_json::from_str::<ExtractState>(&contents) {
+        return state;
+    }
+
+    if let Ok(jobs) = serde_json::from_str::<HashMap<String, ExtractJobInfo>>(&contents) {
+        return ExtractState {
+            jobs,
+            groups: HashMap::new(),
+        };
+    }
+
+    ExtractState::default()
 }
 
 #[cfg(test)]
@@ -1776,6 +2048,30 @@ fn main() {
             // single-format auto-download fast path.
             println!(
                 r#"{{"title":"id-like-bad-title","extractor_key":"Generic","formats":[{{"height":480,"vcodec":"h264"}},{{"height":720,"vcodec":"h264"}}]}}"#
+            );
+            return;
+        } else if url.contains("flat-playlist-partial-fail-test") {
+            // A flat-playlist result whose second entry's own url ends in
+            // `/fail` (handled by the ordinary probe-failure check above,
+            // once that entry becomes its own standalone probe via
+            // `choose_playlist_selection`) -- used to prove one group
+            // member's probe failure doesn't affect its siblings.
+            println!(
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"https://stub.test/a"}},{{"id":"b","title":"Video B","url":"https://stub.test/b/fail"}}]}}"#,
+                url = url
+            );
+            return;
+        } else if let Some(marker_part) = url.strip_prefix("stub://flat-playlist-retry-test/") {
+            // A flat-playlist result with a single entry whose own url is
+            // itself a `stub-fail-once://<marker path>` url -- fails the
+            // first time that entry is probed as a standalone group
+            // member, succeeds on every probe after, used to prove a
+            // retried group member reuses the group's quality rather than
+            // landing back at a fresh format choice.
+            println!(
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"stub-fail-once://{marker}"}}]}}"#,
+                url = url,
+                marker = marker_part
             );
             return;
         } else if url.contains("flat-playlist") {
@@ -1998,6 +2294,16 @@ fn main() {
 
     fn new_manager(download_dir: &Path) -> ExtractJobManager {
         new_manager_with_state_file(download_dir, &download_dir.join("extract_jobs_state.json"))
+    }
+
+    /// Convenience for tests that don't care about the temp dir beyond
+    /// keeping it alive for the manager's lifetime (its own download dir
+    /// and default state-file location). Caller is still responsible for
+    /// `std::fs::remove_dir_all` cleanup, same as every other test here.
+    fn new_manager_in_temp_dir() -> (ExtractJobManager, PathBuf) {
+        let dir = tempfile_dir();
+        let manager = new_manager(&dir);
+        (manager, dir)
     }
 
     fn new_manager_with_state_file(download_dir: &Path, state_file: &Path) -> ExtractJobManager {
@@ -2676,6 +2982,42 @@ fn main() {
     }
 
     #[tokio::test]
+    // The brief's own exact assertion text for this test uses
+    // `.is_some() == false` rather than `!.is_some()` -- kept verbatim,
+    // with the lint silenced locally rather than reworded.
+    #[allow(clippy::bool_comparison)]
+    async fn choosing_a_playlist_selection_creates_a_group_and_member_jobs_at_the_shared_id() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+        let id = manager.probe("stub://flat-playlist-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+
+        manager.choose_playlist_selection(&id, &["a".to_string(), "b".to_string()], "720p").unwrap();
+
+        // The original probing job is gone -- the id now names a group instead.
+        assert!(manager.list().iter().all(|j| j.id != id || j.group_id.is_some() == false));
+        let groups = manager.list_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, id);
+        assert_eq!(groups[0].member_ids.len(), 2);
+
+        let members: Vec<_> = manager.list().into_iter().filter(|j| j.group_id.as_deref() == Some(id.as_str())).collect();
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().all(|m| m.status == ExtractStatus::Probing));
+    }
+
+    #[tokio::test]
+    async fn a_group_members_probe_success_skips_awaiting_format_choice_and_downloads_at_the_chosen_quality() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+        let id = manager.probe("stub://flat-playlist-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        manager.choose_playlist_selection(&id, &["a".to_string()], "720p").unwrap();
+
+        let member_id = manager.list_groups()[0].member_ids[0].clone();
+        let info = wait_for(&manager, &member_id, |j| j.status == ExtractStatus::Downloading || j.status == ExtractStatus::Completed).await;
+        assert_ne!(info.status, ExtractStatus::AwaitingFormatChoice);
+    }
+
+    #[tokio::test]
     async fn a_video_with_a_list_param_still_downloads_only_that_video() {
         let dir = tempfile_dir();
         let manager = new_manager(&dir);
@@ -2829,6 +3171,189 @@ fn main() {
         assert!(!manager.inner.cache.lock().unwrap().contains_key(&id));
         manager.remove(&id).unwrap();
         assert!(!manager.inner.cache.lock().unwrap().contains_key(&id));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn one_members_probe_failure_does_not_affect_its_siblings() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+
+        // "a" probes normally; "b"'s own url ends in `/fail`, routed to the
+        // stub's ordinary probe-failure branch once it becomes its own
+        // standalone group-member probe.
+        let id = manager.probe(
+            "stub://flat-playlist-partial-fail-test".to_string(),
+            HashMap::new(),
+        );
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+
+        manager
+            .choose_playlist_selection(&id, &["a".to_string(), "b".to_string()], "720p")
+            .unwrap();
+
+        let groups = manager.list_groups();
+        assert_eq!(groups.len(), 1);
+        let member_ids = groups[0].member_ids.clone();
+        assert_eq!(member_ids.len(), 2);
+
+        let members = manager.list();
+        let a_id = members
+            .iter()
+            .find(|j| j.group_id.as_deref() == Some(id.as_str()) && j.source_url == "https://stub.test/a")
+            .expect("member for entry 'a' not found")
+            .id
+            .clone();
+        let b_id = members
+            .iter()
+            .find(|j| j.group_id.as_deref() == Some(id.as_str()) && j.source_url == "https://stub.test/b/fail")
+            .expect("member for entry 'b' not found")
+            .id
+            .clone();
+
+        let a_info = wait_for(&manager, &a_id, |j| {
+            matches!(j.status, ExtractStatus::Downloading | ExtractStatus::Completed)
+        })
+        .await;
+        let b_info = wait_for(&manager, &b_id, |j| j.status == ExtractStatus::Failed).await;
+
+        assert!(matches!(
+            a_info.status,
+            ExtractStatus::Downloading | ExtractStatus::Completed
+        ));
+        assert_eq!(b_info.status, ExtractStatus::Failed);
+
+        // A failing member is never removed from the group it belongs to.
+        let groups_after = manager.list_groups();
+        assert_eq!(groups_after[0].member_ids.len(), 2);
+        assert!(groups_after[0].member_ids.contains(&a_id));
+        assert!(groups_after[0].member_ids.contains(&b_id));
+    }
+
+    #[tokio::test]
+    async fn retrying_a_failed_group_member_reuses_the_groups_quality_not_a_fresh_choice() {
+        let (manager, dir) = new_manager_in_temp_dir();
+
+        // The sole entry's own url is itself a `stub-fail-once://<marker>`
+        // url, so its first standalone probe (as a group member) fails and
+        // every probe after succeeds -- exactly `retry()`'s own target
+        // shape.
+        let marker_path = dir.join("retry-marker.txt");
+        let marker_url = marker_path.to_string_lossy().replace('\\', "/");
+        let id = manager.probe(
+            format!("stub://flat-playlist-retry-test/{marker_url}"),
+            HashMap::new(),
+        );
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+
+        manager.choose_playlist_selection(&id, &["a".to_string()], "720p").unwrap();
+        let member_id = manager.list_groups()[0].member_ids[0].clone();
+
+        wait_for(&manager, &member_id, |j| j.status == ExtractStatus::Failed).await;
+
+        manager.retry(&member_id).unwrap();
+
+        let info = wait_for(&manager, &member_id, |j| {
+            matches!(j.status, ExtractStatus::Downloading | ExtractStatus::Completed)
+        })
+        .await;
+        assert_ne!(info.status, ExtractStatus::AwaitingFormatChoice);
+    }
+
+    #[tokio::test]
+    async fn a_group_and_its_members_survive_being_reloaded_from_disk() {
+        let dir = tempfile_dir();
+        let state_file = dir.join("state.json");
+        let manager = new_manager_with_state_file(&dir, &state_file);
+
+        let id = manager.probe("stub://flat-playlist-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        manager
+            .choose_playlist_selection(&id, &["a".to_string(), "b".to_string()], "720p")
+            .unwrap();
+
+        let member_ids = manager.list_groups()[0].member_ids.clone();
+
+        // Deliberately no `.await` between `choose_playlist_selection`
+        // (which already persisted both maps synchronously) and
+        // constructing the reloaded manager below: `#[tokio::test]` runs
+        // on a current-thread runtime, so the member probes just spawned
+        // above have had no chance to run yet, and the state file on disk
+        // still reflects the members at `Probing`, same as an app restart
+        // genuinely interrupting them mid-flight.
+        let reloaded = new_manager_with_state_file(&dir, &state_file);
+
+        let groups = reloaded.list_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, id);
+        assert_eq!(groups[0].member_ids.len(), 2);
+
+        let members = reloaded.list();
+        for member_id in &member_ids {
+            let member = members
+                .iter()
+                .find(|j| &j.id == member_id)
+                .expect("member job vanished after reload");
+            assert_eq!(member.status, ExtractStatus::Failed);
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn choosing_zero_entries_is_rejected_and_creates_no_group() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+        let id = manager.probe("stub://flat-playlist-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        assert!(manager.choose_playlist_selection(&id, &[], "720p").is_err());
+        assert!(manager.list_groups().is_empty());
+    }
+
+    #[test]
+    fn load_extract_jobs_is_backward_compatible_with_the_pre_groups_bare_map_shape() {
+        let dir = tempfile_dir();
+        let state_file = dir.join("old_state.json");
+
+        // The exact shape every state file had before this task: a bare
+        // `HashMap<String, ExtractJobInfo>` JSON object -- no `jobs`/
+        // `groups` wrapper at all, and (since this predates
+        // `group_id`/`group_format` too) no trace of those keys either.
+        // Written directly via `serde_json`, deliberately bypassing
+        // `save_extract_jobs` (which only ever writes the new
+        // `ExtractState` wrapper shape now).
+        let old_job = ExtractJobInfo {
+            id: "old-job".to_string(),
+            source_url: "https://example.com/video".to_string(),
+            title: "An old job".to_string(),
+            status: ExtractStatus::Completed,
+            formats: Vec::new(),
+            playlist_entries: Vec::new(),
+            downloaded_bytes: 100,
+            total_bytes: Some(100),
+            error: None,
+            final_path: Some("C:/downloads/video.mp4".to_string()),
+            created_at: 1_700_000_000,
+            group_id: None,
+            group_format: None,
+        };
+        let mut bare_map = HashMap::new();
+        bare_map.insert(old_job.id.clone(), old_job);
+        let json = serde_json::to_string_pretty(&bare_map).unwrap();
+        std::fs::write(&state_file, json).unwrap();
+
+        let state = load_extract_jobs(&state_file);
+        assert!(
+            state.groups.is_empty(),
+            "an old bare-map file has no groups to recover"
+        );
+        assert_eq!(state.jobs.len(), 1);
+        let loaded = state
+            .jobs
+            .get("old-job")
+            .expect("existing user's job history vanished on upgrade");
+        assert_eq!(loaded.title, "An old job");
+        assert_eq!(loaded.status, ExtractStatus::Completed);
+        assert_eq!(loaded.final_path.as_deref(), Some("C:/downloads/video.mp4"));
 
         std::fs::remove_dir_all(&dir).ok();
     }

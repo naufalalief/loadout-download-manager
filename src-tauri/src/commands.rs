@@ -11,7 +11,7 @@ use std::time::Duration;
 use loadout::download::queue::QueueManager;
 use loadout::download::types::{DownloadInfo, DownloadRequest};
 use loadout::extract::binaries::BinaryManager;
-use loadout::extract::jobs::{ExtractJobInfo, ExtractJobManager};
+use loadout::extract::jobs::{ExtractJobInfo, ExtractJobManager, PlaylistGroupInfo};
 use loadout::history::DownloadHistory;
 use loadout::server::{PAIRING_MODE_DURATION, PairedProfileInfo, PairingState};
 use reqwest::header::{CONTENT_TYPE, RANGE, USER_AGENT};
@@ -414,6 +414,25 @@ pub fn choose_extract_format(
     jobs: State<Arc<ExtractJobManager>>,
 ) -> Result<(), String> {
     jobs.choose_format(&id, &format_label)
+}
+
+/// Confirms a playlist/channel selection for an extract job awaiting one,
+/// turning it into a group plus one fresh per-video job per selected
+/// entry, each probing at `quality_label`.
+#[tauri::command]
+pub fn choose_playlist_selection(
+    id: String,
+    selected_entry_ids: Vec<String>,
+    quality_label: String,
+    jobs: State<Arc<ExtractJobManager>>,
+) -> Result<(), String> {
+    jobs.choose_playlist_selection(&id, &selected_entry_ids, &quality_label)
+}
+
+/// Returns the current snapshot of every confirmed playlist/channel group.
+#[tauri::command]
+pub fn list_playlist_groups(jobs: State<Arc<ExtractJobManager>>) -> Vec<PlaylistGroupInfo> {
+    jobs.list_groups()
 }
 
 /// Kills an extract job's live subprocess (if any) and marks it canceled.
