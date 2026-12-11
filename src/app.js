@@ -1319,7 +1319,10 @@ function updateGroupRow(els, group) {
   if (els.cSize.textContent !== sizeText) els.cSize.textContent = sizeText;
   updateProgressCell(els, aggregate);
   updateGroupStatusCell(els, group);
-  updateActions(els, group, groupStatusSummary(group).label);
+  updateActions(els, group, groupStatusSummary(group).label, false);
+  if (openUnfoldIds.has(els.rowId)) {
+    els.unfold.replaceChildren(...buildGroupUnfoldContent(group));
+  }
 }
 
 function updateRow(els, item) {
@@ -1435,13 +1438,15 @@ function updateStatusCell(els, item, word) {
 // Hover action links only change when the status does, so they are only
 // rebuilt then -- a click in progress is never interrupted by an ordinary
 // poll. A status change also closes this row's unfold, whose contents were
-// built for the old status.
-function updateActions(els, item, actionsKey) {
+// built for the old status -- except for a group (`closeOnChange = false`,
+// see `updateGroupRow`), whose unfold is a live member list that should
+// refresh in place instead of slamming shut mid-download.
+function updateActions(els, item, actionsKey, closeOnChange = true) {
   if (els.actionsKey === actionsKey) return;
   const firstBuild = els.actionsKey === null;
   els.actionsKey = actionsKey;
   els.acts.replaceChildren(...actionsFor(item).map((action) => buildActionLink(els, action)));
-  if (!firstBuild && openUnfoldIds.has(els.rowId)) closeUnfold(els.rowId);
+  if (closeOnChange && !firstBuild && openUnfoldIds.has(els.rowId)) closeUnfold(els.rowId);
 }
 
 function updateDownloadRow(els, download) {
