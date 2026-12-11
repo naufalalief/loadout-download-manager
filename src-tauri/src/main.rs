@@ -221,6 +221,8 @@ fn main() {
             commands::rename_paired_profile,
             commands::list_extract_jobs,
             commands::choose_extract_format,
+            commands::choose_playlist_selection,
+            commands::list_playlist_groups,
             commands::cancel_extract_job,
             commands::retry_extract_job,
             commands::remove_extract_job,
