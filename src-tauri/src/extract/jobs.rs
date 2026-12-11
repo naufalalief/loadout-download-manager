@@ -1003,7 +1003,7 @@ impl Inner {
         };
 
         if json.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
-            self.land_in_awaiting_playlist_selection(&id, &json);
+            self.land_in_awaiting_playlist_selection(&id, &json, &headers).await;
             return;
         }
 
@@ -1155,11 +1155,77 @@ impl Inner {
         }
     }
 
+    /// Runs one yt-dlp probe (the same `--no-playlist --flat-playlist
+    /// --dump-single-json` invocation `run_probe` itself builds above) and
+    /// returns its parsed JSON result. Used by
+    /// `land_in_awaiting_playlist_selection` for the one extra probe it
+    /// runs against a playlist/channel's first entry, to find that video's
+    /// real available formats. Deliberately not registered in
+    /// `self.children`: unlike a job's own main probe/download subprocess,
+    /// nothing here is fatal to the job if it fails or outlives a
+    /// cancellation -- see that caller's own doc comment.
+    async fn run_ytdlp_probe_json(&self, url: &str, headers: &HashMap<String, String>) -> Result<Value, String> {
+        let ytdlp = self.resolve_ytdlp().await?;
+
+        let mut cmd = Command::new(&ytdlp);
+        hide_console_window(&mut cmd);
+        cmd.arg("--no-playlist").arg("--flat-playlist").arg("--dump-single-json");
+        add_youtube_client_fallback_args(&mut cmd);
+        add_header_args(&mut cmd, headers);
+        cmd.arg(url);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| "canceled".to_string())?;
+
+        let mut child = cmd.spawn().map_err(|e| format!("failed to launch yt-dlp: {e}"))?;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+
+        let stdout_fut = async {
+            let mut buf = Vec::new();
+            if let Some(stdout) = stdout.as_mut() {
+                let _ = stdout.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let stderr_fut = async {
+            let mut buf = Vec::new();
+            if let Some(stderr) = stderr.as_mut() {
+                let _ = stderr.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (stdout_buf, stderr_buf) = tokio::join!(stdout_fut, stderr_fut);
+        let exit_status = child.wait().await.ok();
+
+        if !exit_status.map(|s| s.success()).unwrap_or(false) {
+            let message = first_nonempty_stderr_line(&stderr_buf)
+                .unwrap_or_else(|| "Unsupported or unrecognized URL".to_string());
+            return Err(message);
+        }
+
+        let stdout_str = String::from_utf8_lossy(&stdout_buf);
+        serde_json::from_str(&stdout_str).map_err(|_| "Unsupported or unrecognized URL".to_string())
+    }
+
     /// Parks a playlist/channel probe in `AwaitingPlaylistSelection` with
     /// its shallow entry list. Entries missing an `id` or `url` are skipped
     /// (same skip-incomplete rule `extract_formats` applies to formats
     /// missing `height`). An empty result fails the job instead.
-    fn land_in_awaiting_playlist_selection(&self, id: &str, json: &Value) {
+    ///
+    /// Also runs one extra probe against just the first entry's own url
+    /// (never every entry -- that would be slow for a large playlist/
+    /// channel) so the selection checklist's quality dropdown can offer
+    /// that video's real available formats instead of only the frontend's
+    /// fixed canonical ladder. Best-effort: any failure here (network
+    /// hiccup, yt-dlp error, a cancellation racing this call) must never
+    /// fail the whole playlist landing -- it just leaves `formats` empty,
+    /// which the frontend already falls back to the canonical ladder for.
+    async fn land_in_awaiting_playlist_selection(&self, id: &str, json: &Value, headers: &HashMap<String, String>) {
         let playlist_entries: Vec<PlaylistEntry> = json
             .get("entries")
             .and_then(|v| v.as_array())
@@ -1189,6 +1255,20 @@ impl Inner {
             return;
         }
 
+        let formats = if self.is_canceled(id) {
+            Vec::new()
+        } else {
+            match self.run_ytdlp_probe_json(&playlist_entries[0].url, headers).await {
+                Ok(first_entry_json) => extract_formats(&first_entry_json),
+                Err(e) => {
+                    eprintln!(
+                        "extract job {id}: first-entry format probe failed, selection checklist falls back to the canonical ladder: {e}"
+                    );
+                    Vec::new()
+                }
+            }
+        };
+
         let changed = {
             let mut jobs = self.jobs.lock().unwrap();
             if let Some(job) = jobs.get_mut(id)
@@ -1201,6 +1281,7 @@ impl Inner {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| job.source_url.clone());
                 job.playlist_entries = playlist_entries;
+                job.formats = formats;
                 job.status = ExtractStatus::AwaitingPlaylistSelection;
                 true
             } else {
@@ -1978,6 +2059,13 @@ mod tests {
     ///     appends its full argv to `<marker's dir>/probe_args.log`, so a
     ///     test can confirm the exact same header flags reached both the
     ///     original probe and the retry.
+    ///   - `stub-fail-twice://<marker path>`: same idea, but fails the
+    ///     first TWO calls (a counter in the marker file, not just its
+    ///     existence) and only succeeds from the third -- used where a url
+    ///     is probed twice before the behavior under test cares, e.g. a
+    ///     playlist/channel's first entry, probed once by
+    ///     `land_in_awaiting_playlist_selection`'s extra format probe and
+    ///     again as that entry's own real first probe once chosen.
     ///   - ends with `/fail`: exits 1 with `ERROR: Unsupported URL` on
     ///     stderr.
     ///   - contains `dedup`: emits formats with duplicate/zero heights and
@@ -2084,6 +2172,36 @@ fn main() {
             return;
         }
 
+        if let Some(marker_path) = url.strip_prefix("stub-fail-twice://") {
+            // Same idea as `stub-fail-once://` above, but fails the first
+            // TWO calls and only succeeds from the third on -- used where
+            // a url is probed twice before the behavior under test cares
+            // (the extra first-entry format probe a playlist/channel
+            // landing runs, then the chosen entry's own real probe as a
+            // group member), so the failure the test actually wants to
+            // observe survives past that first, incidental probe.
+            let marker = Path::new(marker_path);
+            if let Some(marker_dir) = marker.parent() {
+                append_log(&marker_dir.join("probe_args.log"), &joined_args);
+            }
+
+            let failures_so_far: u32 = fs::read_to_string(marker)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            if failures_so_far >= 2 {
+                println!(
+                    r#"{{"title":"probed:{url}","formats":[{{"height":480,"vcodec":"h264"}},{{"height":720,"vcodec":"h264"}}]}}"#,
+                    url = url
+                );
+            } else {
+                let _ = fs::write(marker, (failures_so_far + 1).to_string());
+                eprintln!("ERROR: Unsupported URL");
+                std::process::exit(1);
+            }
+            return;
+        }
+
         if url.ends_with("/fail") {
             eprintln!("ERROR: Unsupported URL");
             std::process::exit(1);
@@ -2128,6 +2246,13 @@ fn main() {
             // "Audio (MP3)" option only gets added alongside a real
             // video ladder, never for the no-height (non-video) case.
             r#"[{"height":720,"vcodec":"h264"},{"height":480,"vcodec":"h264"},{"vcodec":"none","acodec":"opus","filesize":5000000}]"#
+        } else if url.contains("low-res-video") {
+            // The real formats for `flat-playlist-first-entry-formats-test`'s
+            // one entry -- deliberately capped well under the frontend's
+            // fixed canonical ladder's top end, so a test can tell "the
+            // checklist's real probed formats" apart from both that ladder
+            // and this stub's own generic two-format default.
+            r#"[{"height":360,"vcodec":"h264"},{"height":240,"vcodec":"h264"}]"#
         } else if url.contains("generic-title-test") {
             // Shaped like yt-dlp's generic extractor: a real `extractor_key`
             // of "Generic", with a deliberately bad (id-like) `title` --
@@ -2172,15 +2297,43 @@ fn main() {
                 url = url
             );
             return;
+        } else if url.contains("flat-playlist-first-entry-formats-test") {
+            // A flat-playlist result with a single entry whose own url is
+            // `https://stub.test/low-res-video` (handled by the probe-mode
+            // formats branch below) -- used to prove
+            // `land_in_awaiting_playlist_selection`'s extra probe against
+            // just that first entry actually reaches the job's `formats`,
+            // rather than the job staying stuck with none.
+            println!(
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"https://stub.test/low-res-video"}}]}}"#,
+                url = url
+            );
+            return;
+        } else if url.contains("flat-playlist-first-entry-probe-fails-test") {
+            // Same shape, but the first (and only) entry's own url ends in
+            // `/fail` (handled by the ordinary probe-failure check above) --
+            // used to prove that extra probe's failure degrades gracefully
+            // (an empty `formats`, never failing the whole playlist
+            // landing).
+            println!(
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"https://stub.test/a/fail"}}]}}"#,
+                url = url
+            );
+            return;
         } else if let Some(marker_part) = url.strip_prefix("stub://flat-playlist-retry-test/") {
             // A flat-playlist result with a single entry whose own url is
-            // itself a `stub-fail-once://<marker path>` url -- fails the
-            // first time that entry is probed as a standalone group
-            // member, succeeds on every probe after, used to prove a
-            // retried group member reuses the group's quality rather than
-            // landing back at a fresh format choice.
+            // itself a `stub-fail-twice://<marker path>` url -- that url is
+            // probed twice before a group member's own retry is what's
+            // under test: once by `land_in_awaiting_playlist_selection`'s
+            // extra first-entry format probe (right after this lands in
+            // `AwaitingPlaylistSelection`), and once more as the group
+            // member's own real first probe once chosen. Both must fail,
+            // so the member actually reaches `Failed`; only the THIRD
+            // call (the retry this test exercises) succeeds -- used to
+            // prove a retried group member reuses the group's quality
+            // rather than landing back at a fresh format choice.
             println!(
-                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"stub-fail-once://{marker}"}}]}}"#,
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"stub-fail-twice://{marker}"}}]}}"#,
                 url = url,
                 marker = marker_part
             );
@@ -3093,6 +3246,37 @@ fn main() {
     }
 
     #[tokio::test]
+    async fn landing_in_awaiting_playlist_selection_probes_the_first_entrys_real_formats() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+
+        // The first (and only) entry's own url is `low-res-video`, probed
+        // at 360p/240p by the stub -- well under both the frontend's
+        // fixed canonical ladder and this stub's own generic two-format
+        // default, so there's no ambiguity about whether a real extra
+        // probe actually ran.
+        let id = manager.probe("stub://flat-playlist-first-entry-formats-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+
+        let labels: Vec<&str> = info.formats.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, vec!["360p", "240p"]);
+    }
+
+    #[tokio::test]
+    async fn landing_in_awaiting_playlist_selection_leaves_formats_empty_if_the_first_entrys_probe_fails() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+
+        // The playlist itself still lands fine; its one entry's own url
+        // fails when the extra probe is run against it -- the job must
+        // still reach `AwaitingPlaylistSelection` with its entries intact,
+        // just with an empty `formats` for the frontend to fall back on.
+        let id = manager.probe("stub://flat-playlist-first-entry-probe-fails-test".to_string(), HashMap::new());
+        let info = wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+
+        assert!(info.formats.is_empty());
+        assert_eq!(info.playlist_entries.len(), 1);
+    }
+
+    #[tokio::test]
     // The brief's own exact assertion text for this test uses
     // `.is_some() == false` rather than `!.is_some()` -- kept verbatim,
     // with the lint silenced locally rather than reworded.
@@ -3364,10 +3548,13 @@ fn main() {
     async fn retrying_a_failed_group_member_reuses_the_groups_quality_not_a_fresh_choice() {
         let (manager, dir) = new_manager_in_temp_dir();
 
-        // The sole entry's own url is itself a `stub-fail-once://<marker>`
-        // url, so its first standalone probe (as a group member) fails and
-        // every probe after succeeds -- exactly `retry()`'s own target
-        // shape.
+        // The sole entry's own url is itself a `stub-fail-twice://<marker>`
+        // url: its first probe (the extra first-entry format probe run
+        // while landing in `AwaitingPlaylistSelection`) and its second
+        // probe (its own real first probe as a group member) both fail;
+        // only the third (this test's `retry()` call) succeeds -- exactly
+        // `retry()`'s own target shape, now accounting for that extra
+        // preview probe too.
         let marker_path = dir.join("retry-marker.txt");
         let marker_url = marker_path.to_string_lossy().replace('\\', "/");
         let id = manager.probe(
