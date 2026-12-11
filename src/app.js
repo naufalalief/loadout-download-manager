@@ -364,6 +364,9 @@ document.getElementById("selection-remove-btn").addEventListener("click", async 
       cancelLabel: "Keep files",
       danger: true,
     });
+    // Dismissing without picking a button must abort the whole bulk
+    // removal, not fall through as if "Keep files" had been chosen.
+    if (deleteFiles === null) return;
   }
 
   for (const item of items) {
@@ -422,9 +425,13 @@ function createRow(item) {
   const cStatus = makeCell("c-status");
   const cDate = makeCell("c-date");
   // Hover-only action links (CSS swaps `.acts` in for `.c-status` on hover
-  // or keyboard focus -- see `.trow:focus-within` in styles.css).
+  // or keyboard focus -- see `.trow:focus-within` in styles.css). Must sit
+  // immediately after `cStatus` in DOM order (both are 84px, flex-shrink:
+  // 0) so hiding one and showing the other fills the exact same slot --
+  // placed after `cDate` instead, hiding `.c-status` would shift `cDate`
+  // left into status's slot and `acts` into date's old slot.
   const acts = makeCell("acts");
-  row.append(cSelect, cName, cProgress, cSize, cStatus, cDate, acts);
+  row.append(cSelect, cName, cProgress, cSize, cStatus, acts, cDate);
 
   // The row's one accordion panel -- right-click menu and the per-download
   // speed-limit form both render into this (see `openUnfold`/
@@ -510,8 +517,16 @@ function confirmModal({ message, confirmLabel = "OK", cancelLabel = "Cancel", da
       backdrop.remove();
       resolve(result);
     }
+    // Dismissing without picking a button (Escape, or clicking the
+    // backdrop) resolves `null` -- distinct from `false`, which is the
+    // cancel BUTTON's own explicit choice. For a plain yes/no confirm
+    // these mean the same thing to every caller (both are falsy), but a
+    // caller whose cancel button has its own meaning beyond "abort" (e.g.
+    // "Keep file", which still proceeds with a remove) needs to tell
+    // "user explicitly chose that" apart from "user just closed the
+    // dialog" -- see `removeItem` and the bulk-remove handler.
     function onKeydown(event) {
-      if (event.key === "Escape") finish(false);
+      if (event.key === "Escape") finish(null);
     }
 
     const cancelBtn = document.createElement("button");
@@ -530,7 +545,7 @@ function confirmModal({ message, confirmLabel = "OK", cancelLabel = "Cancel", da
     box.appendChild(actions);
     backdrop.appendChild(box);
     backdrop.addEventListener("click", (event) => {
-      if (event.target === backdrop) finish(false);
+      if (event.target === backdrop) finish(null);
     });
 
     document.body.appendChild(backdrop);
@@ -557,6 +572,10 @@ async function removeItem(item) {
       cancelLabel: "Keep file",
       danger: true,
     });
+    // Dismissing without picking a button (Escape/backdrop click) must
+    // not remove anything -- only `null` means "the user backed out",
+    // `false` is "Keep file" explicitly chosen, which still removes.
+    if (deleteFile === null) return;
     if (deleteFile) {
       await invoke(removeAndDeleteCmd, { id: item.id });
       return;
