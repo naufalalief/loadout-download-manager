@@ -624,8 +624,23 @@ impl ExtractJobManager {
             ));
         }
 
+        let group_id = job.group_id.clone();
         jobs.remove(id);
         drop(jobs);
+
+        // The removed job was a playlist-group member -- shrink its
+        // group's own membership list to match, dropping the group
+        // entirely once its last member is gone.
+        if let Some(gid) = group_id {
+            let mut groups = self.inner.groups.lock().unwrap();
+            if let Some(group) = groups.get_mut(&gid) {
+                group.member_ids.retain(|member_id| member_id != id);
+                if group.member_ids.is_empty() {
+                    groups.remove(&gid);
+                }
+            }
+        }
+
         self.inner.persist_jobs();
 
         self.inner.cache.lock().unwrap().remove(id);
@@ -654,6 +669,72 @@ impl ExtractJobManager {
 
         if let Some(path) = final_path {
             let _ = std::fs::remove_file(&path);
+        }
+
+        Ok(())
+    }
+
+    /// Cancels every member of the playlist/channel group `id`, in one
+    /// call -- mirrors calling [`Self::cancel`] once per member, except
+    /// it snapshots `member_ids` up front so canceling one member (which
+    /// mutates `jobs` but never `groups`) can't disturb the iteration. A
+    /// no-op for any member already in a terminal status, same as a
+    /// direct `cancel()` call would be.
+    pub fn cancel_group(&self, id: &str) {
+        let member_ids = self
+            .inner
+            .groups
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|group| group.member_ids.clone())
+            .unwrap_or_default();
+
+        for member_id in member_ids {
+            self.cancel(&member_id);
+        }
+    }
+
+    /// Removes every terminal-status member of the playlist/channel
+    /// group `id`, in one call. A member still live (`Probing`,
+    /// `AwaitingFormatChoice`, `Downloading`) is left alone -- its own
+    /// `remove()` call would `Err`, so that `Err` is swallowed here
+    /// rather than aborting the whole batch; `remove()`'s own group
+    /// bookkeeping (see its doc comment) already shrinks `member_ids` as
+    /// each removable member is removed, so no further group update is
+    /// needed here.
+    pub fn remove_group(&self, id: &str) -> Result<(), String> {
+        let member_ids = self
+            .inner
+            .groups
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|group| group.member_ids.clone())
+            .ok_or_else(|| format!("no playlist group with id '{id}'"))?;
+
+        for member_id in member_ids {
+            let _ = self.remove(&member_id);
+        }
+
+        Ok(())
+    }
+
+    /// Same as [`Self::remove_group`], but each removed member that's
+    /// `Completed` also has its finished file deleted from disk -- mirrors
+    /// [`Self::remove_and_delete_file`] applied per member.
+    pub fn remove_group_and_delete_files(&self, id: &str) -> Result<(), String> {
+        let member_ids = self
+            .inner
+            .groups
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|group| group.member_ids.clone())
+            .ok_or_else(|| format!("no playlist group with id '{id}'"))?;
+
+        for member_id in member_ids {
+            let _ = self.remove_and_delete_file(&member_id);
         }
 
         Ok(())
@@ -957,6 +1038,14 @@ impl Inner {
                     && job.status != ExtractStatus::Canceled
                 {
                     job.title = title;
+                    // Mirrors the single-format fast path right below --
+                    // this member is going straight to downloading, same
+                    // as that branch, so it needs the same status/byte
+                    // seeding (otherwise it stays stuck looking like it's
+                    // still `Probing` for its entire download).
+                    job.status = ExtractStatus::Downloading;
+                    job.total_bytes = fmt.size_bytes;
+                    job.downloaded_bytes = 0;
                     true
                 } else {
                     false
@@ -2061,6 +2150,28 @@ fn main() {
                 url = url
             );
             return;
+        } else if url.contains("flat-playlist-cancel-group-test") {
+            // A flat-playlist result whose two entries' own urls both end
+            // in `/slow` (handled by the download-mode `/slow` branch
+            // below, once each entry becomes its own standalone group-
+            // member download) -- used to prove `cancel_group()` kills
+            // every still-running member's subprocess, not just the
+            // first.
+            println!(
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"https://stub.test/a/slow"}},{{"id":"b","title":"Video B","url":"https://stub.test/b/slow"}}]}}"#,
+                url = url
+            );
+            return;
+        } else if url.contains("flat-playlist-mixed-speed-test") {
+            // A flat-playlist result with one ordinary (fast) entry and
+            // one `/slow` entry -- used to prove `remove_group()` removes
+            // a terminal member while leaving a still-running one (and
+            // its group membership) alone.
+            println!(
+                r#"{{"title":"probed:{url}","_type":"playlist","entries":[{{"id":"a","title":"Video A","url":"https://stub.test/a"}},{{"id":"b","title":"Video B","url":"https://stub.test/b/slow"}}]}}"#,
+                url = url
+            );
+            return;
         } else if let Some(marker_part) = url.strip_prefix("stub://flat-playlist-retry-test/") {
             // A flat-playlist result with a single entry whose own url is
             // itself a `stub-fail-once://<marker path>` url -- fails the
@@ -3018,6 +3129,25 @@ fn main() {
     }
 
     #[tokio::test]
+    async fn a_group_members_probe_success_sets_downloading_status_before_completing() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+        // A single `/slow` entry, so its 10s download window gives this
+        // test a real chance to observe `Downloading` rather than racing
+        // straight past it to `Completed`.
+        let id = manager.probe("stub://flat-playlist-cancel-group-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        manager.choose_playlist_selection(&id, &["a".to_string()], "720p").unwrap();
+
+        let member_id = manager.list_groups()[0].member_ids[0].clone();
+        let info = wait_for(&manager, &member_id, |j| j.status == ExtractStatus::Downloading).await;
+        assert_eq!(info.status, ExtractStatus::Downloading);
+
+        // Clean up without waiting out the full 10s sleep.
+        manager.cancel(&member_id);
+        wait_for(&manager, &member_id, |j| j.status == ExtractStatus::Canceled).await;
+    }
+
+    #[tokio::test]
     async fn a_video_with_a_list_param_still_downloads_only_that_video() {
         let dir = tempfile_dir();
         let manager = new_manager(&dir);
@@ -3356,5 +3486,110 @@ fn main() {
         assert_eq!(loaded.final_path.as_deref(), Some("C:/downloads/video.mp4"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn removing_one_member_shrinks_the_group_and_removing_the_last_deletes_it() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+        let id = manager.probe("stub://flat-playlist-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        manager
+            .choose_playlist_selection(&id, &["a".to_string(), "b".to_string()], "720p")
+            .unwrap();
+
+        let member_ids = manager.list_groups()[0].member_ids.clone();
+        assert_eq!(member_ids.len(), 2);
+        for member_id in &member_ids {
+            wait_for(&manager, member_id, |j| j.status == ExtractStatus::Completed).await;
+        }
+
+        manager.remove(&member_ids[0]).unwrap();
+        let groups = manager.list_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].member_ids.len(), 1);
+        assert_eq!(groups[0].member_ids[0], member_ids[1]);
+
+        manager.remove(&member_ids[1]).unwrap();
+        assert!(manager.list_groups().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_group_kills_every_still_running_members_subprocess() {
+        let (manager, dir) = new_manager_in_temp_dir();
+        let id = manager.probe("stub://flat-playlist-cancel-group-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        manager
+            .choose_playlist_selection(&id, &["a".to_string(), "b".to_string()], "720p")
+            .unwrap();
+
+        let member_ids = manager.list_groups()[0].member_ids.clone();
+        assert_eq!(member_ids.len(), 2);
+        for member_id in &member_ids {
+            wait_for(&manager, member_id, |j| j.status == ExtractStatus::Downloading).await;
+        }
+
+        manager.cancel_group(&id);
+
+        for member_id in &member_ids {
+            let info = wait_for(&manager, member_id, |j| j.status == ExtractStatus::Canceled).await;
+            assert_eq!(info.status, ExtractStatus::Canceled);
+        }
+
+        // The real proof, same as the single-job cancel test: both stub
+        // subprocesses only write this marker after their full 10s sleep,
+        // right before they'd otherwise report success.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(
+            !dir.join("slow_completed_marker.txt").exists(),
+            "a group member's stub subprocess ran to completion despite cancel_group() -- it was not actually killed"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_group_removes_terminal_members_and_leaves_running_ones() {
+        let (manager, _dir) = new_manager_in_temp_dir();
+        let id = manager.probe("stub://flat-playlist-mixed-speed-test".to_string(), HashMap::new());
+        wait_for(&manager, &id, |j| j.status == ExtractStatus::AwaitingPlaylistSelection).await;
+        manager
+            .choose_playlist_selection(&id, &["a".to_string(), "b".to_string()], "720p")
+            .unwrap();
+
+        let member_ids = manager.list_groups()[0].member_ids.clone();
+        assert_eq!(member_ids.len(), 2);
+        let members = manager.list();
+        let fast_id = members
+            .iter()
+            .find(|j| j.group_id.as_deref() == Some(id.as_str()) && j.source_url == "https://stub.test/a")
+            .expect("fast member not found")
+            .id
+            .clone();
+        let slow_id = members
+            .iter()
+            .find(|j| j.group_id.as_deref() == Some(id.as_str()) && j.source_url == "https://stub.test/b/slow")
+            .expect("slow member not found")
+            .id
+            .clone();
+
+        wait_for(&manager, &fast_id, |j| j.status == ExtractStatus::Completed).await;
+        wait_for(&manager, &slow_id, |j| j.status == ExtractStatus::Downloading).await;
+
+        manager.remove_group(&id).unwrap();
+
+        assert!(manager.list().into_iter().all(|j| j.id != fast_id));
+        let slow_info = manager
+            .list()
+            .into_iter()
+            .find(|j| j.id == slow_id)
+            .expect("still-downloading member must not be removed");
+        assert_eq!(slow_info.status, ExtractStatus::Downloading);
+
+        let groups = manager.list_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].member_ids, vec![slow_id.clone()]);
+
+        // Cancel the still-running member directly so it doesn't outlive
+        // the test.
+        manager.cancel(&slow_id);
+        wait_for(&manager, &slow_id, |j| j.status == ExtractStatus::Canceled).await;
     }
 }

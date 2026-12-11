@@ -469,6 +469,30 @@ pub fn remove_extract_job_and_delete_file(
     jobs.remove_and_delete_file(&id)
 }
 
+/// Cancels every member of a playlist/channel group, in one call.
+#[tauri::command]
+pub fn cancel_playlist_group(id: String, jobs: State<Arc<ExtractJobManager>>) -> Result<(), String> {
+    jobs.cancel_group(&id);
+    Ok(())
+}
+
+/// Removes every terminal-status member of a playlist/channel group, in
+/// one call. A member still live is left alone.
+#[tauri::command]
+pub fn remove_playlist_group(id: String, jobs: State<Arc<ExtractJobManager>>) -> Result<(), String> {
+    jobs.remove_group(&id)
+}
+
+/// Same as `remove_playlist_group`, but each removed member that's
+/// `Completed` also has its finished file deleted from disk.
+#[tauri::command]
+pub fn remove_playlist_group_and_delete_files(
+    id: String,
+    jobs: State<Arc<ExtractJobManager>>,
+) -> Result<(), String> {
+    jobs.remove_group_and_delete_files(&id)
+}
+
 /// Unconditionally re-fetches and overwrites `yt-dlp.exe`.
 #[tauri::command]
 pub async fn check_ytdlp_update(binaries: State<'_, Arc<BinaryManager>>) -> Result<String, String> {
