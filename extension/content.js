@@ -547,21 +547,44 @@
     return window.location.pathname === '/playlist';
   }
 
+  // "Play all", in every language this extension has actually been tested
+  // in. YouTube's internal element/class names churn across redesigns, but
+  // this button's own visible label is the one thing stable enough to
+  // anchor on without hardcoding a YouTube-version-specific selector.
+  const PLAY_ALL_LABELS = new Set(['play all', 'putar semua']);
+
   /**
-   * The playlist header's row of icon actions (Save / Share / the "..."
-   * overflow menu), across the two generations of YouTube's playlist page
-   * markup this has been seen on. Returns null if neither matches -- the
-   * caller falls back to a fixed-position pill rather than never showing
-   * the button at all when YouTube's markup shifts again.
+   * The playlist header's row of controls (Play all, Save, Share, the
+   * "..." overflow menu): found by locating the Play-all button itself via
+   * its own label, then walking up from it to the first ancestor that also
+   * contains at least a couple of its sibling icon buttons -- rather than
+   * guessing at YouTube's internal element/class names directly, which
+   * change across redesigns. Returns null (caller falls back to a
+   * fixed-position pill) only if no Play-all button is found at all.
    */
   function findPlaylistActionsRow() {
-    for (const host of ['ytd-playlist-header-renderer', 'ytd-playlist-sidebar-primary-info-renderer']) {
-      const row = document.querySelector(`${host} #menu, ${host} ytd-menu-renderer`);
-      if (row) {
-        return row;
+    const candidates = document.querySelectorAll('button, yt-button-shape, ytd-button-renderer, tp-yt-paper-button, a');
+    let playAllEl = null;
+    for (const el of candidates) {
+      const text = (el.textContent || '').trim().toLowerCase();
+      if (PLAY_ALL_LABELS.has(text)) {
+        playAllEl = el;
+        break;
       }
     }
-    return null;
+    if (!playAllEl) {
+      return null;
+    }
+
+    let ancestor = playAllEl.parentElement;
+    for (let i = 0; i < 4 && ancestor; i++) {
+      const siblingButtons = ancestor.querySelectorAll('button, yt-button-shape, ytd-button-renderer, tp-yt-paper-button');
+      if (siblingButtons.length >= 3) {
+        return ancestor;
+      }
+      ancestor = ancestor.parentElement;
+    }
+    return playAllEl.parentElement;
   }
 
   function ensurePlaylistButton() {
