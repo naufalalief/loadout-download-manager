@@ -547,22 +547,51 @@
     return window.location.pathname === '/playlist';
   }
 
-  // Fixed just below YouTube's own top header/search bar -- that bar sits
-  // at a consistent height across every YouTube layout and redesign, so
-  // this placement needs no dependency on YouTube's internal (and
-  // frequently-changing) page markup. It also keeps clear of both the
-  // scrolling video list below it (never covers a thumbnail while
-  // scrolling, unlike the bottom-right corner this used to sit in) and a
-  // miniplayer (which docks bottom-right).
-  function placePlaylistHost(host) {
-    host.style.position = 'fixed';
-    host.style.top = '72px';
-    host.style.right = '24px';
-    (document.documentElement || document.body).appendChild(host);
+  // "Play all", in every language this extension has actually been tested
+  // in -- read-only, just to find where it sits on screen. Never used to
+  // reparent anything into YouTube's own tree (that's what made every
+  // earlier attempt at this fragile: a hidden duplicate element could
+  // silently swallow the button). Worst case here is landing at a
+  // wrong-but-still-visible position, never an invisible one.
+  const PLAY_ALL_LABELS = new Set(['play all', 'putar semua']);
+
+  function findPlayAllElement() {
+    for (const el of document.body.querySelectorAll('*')) {
+      const text = (el.textContent || '').trim().toLowerCase();
+      if (PLAY_ALL_LABELS.has(text) && el.offsetParent !== null) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  // Repositions the host (already a standalone child of <html>, never
+  // reparented) on every call -- absolute-positioned just below the real
+  // Play-all button when it can be found, so it scrolls along with the
+  // page and stays put next to it; a fixed spot under YouTube's own
+  // header bar otherwise (e.g. the very first call or two, before
+  // YouTube's own async-rendered header exists yet).
+  function positionPlaylistHost(host) {
+    const anchor = findPlayAllElement();
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      host.style.position = 'absolute';
+      host.style.top = `${rect.bottom + window.scrollY + 8}px`;
+      host.style.left = `${rect.left + window.scrollX}px`;
+      host.style.right = '';
+      host.style.bottom = '';
+    } else {
+      host.style.position = 'fixed';
+      host.style.top = '72px';
+      host.style.right = '24px';
+      host.style.left = '';
+      host.style.bottom = '';
+    }
   }
 
   function ensurePlaylistButton() {
     if (playlistHost) {
+      positionPlaylistHost(playlistHost);
       return;
     }
 
@@ -626,7 +655,8 @@
     shadow.appendChild(style);
     shadow.appendChild(button);
 
-    placePlaylistHost(host);
+    (document.documentElement || document.body).appendChild(host);
+    positionPlaylistHost(host);
 
     playlistHost = host;
     playlistButton = button;
