@@ -26,7 +26,6 @@ const addUrlEl = document.getElementById("add-url");
 const addErrorEl = document.getElementById("add-error");
 
 const filterStatusGroupEl = document.getElementById("filter-status");
-const filterSourceGroupEl = document.getElementById("filter-source");
 const emptyStateTitleEl = document.getElementById("empty-state-title");
 const emptyStateSubEl = document.getElementById("empty-state-sub");
 
@@ -236,13 +235,11 @@ const EXTRACT_TERMINAL_STATUSES = ["Completed", "Failed", "Canceled"];
 // row.
 const TERMINAL_STATUSES = ["Completed", "Failed", "Canceled"];
 
-// The queue list's two independent, AND-combined filter tab rows (see
-// buildFilterGroup/statusBucketFor/sourceBucketFor/matchesFilters below).
-// Both default to "All" and are never persisted across restarts.
+// The queue list's filter tab row (see
+// buildFilterGroup/statusBucketFor/matchesFilters below). Defaults to
+// "All" and is never persisted across restarts.
 const STATUS_FILTER_TABS = ["All", "Downloading", "Completed", "Failed"];
-const SOURCE_FILTER_TABS = ["All", "Video", "Playlist", "Direct"];
 let statusFilter = "All";
-let sourceFilter = "All";
 
 // A item's status bucket for the status filter tabs -- `null` for
 // `Canceled` (and anything else not covered), so a Canceled row matches
@@ -263,18 +260,8 @@ function statusBucketFor(item) {
   return null; // Canceled
 }
 
-// A item's source bucket for the source filter tabs.
-function sourceBucketFor(item) {
-  if (item.kind === "group") return "Playlist";
-  if (item.kind === "extract") return "Video";
-  return "Direct";
-}
-
 function matchesFilters(item) {
-  return (
-    (statusFilter === "All" || statusBucketFor(item) === statusFilter) &&
-    (sourceFilter === "All" || sourceBucketFor(item) === sourceFilter)
-  );
+  return statusFilter === "All" || statusBucketFor(item) === statusFilter;
 }
 
 // Populates a .filtergroup with one .filtertab button per label, wiring
@@ -374,7 +361,11 @@ function updateSelectAllCheckbox() {
   if (!selectionMode) return;
   const removableEls = Array.from(rowsById.values()).filter((els) => {
     const item = els.currentItem;
-    return item != null && (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
+    return (
+      els.row.isConnected &&
+      item != null &&
+      (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status)
+    );
   });
   if (removableEls.length === 0) {
     selectAllCheckboxEl.checked = false;
@@ -403,13 +394,16 @@ function setSelectionMode(on) {
 
 document.getElementById("selectmodebtn").addEventListener("click", () => setSelectionMode(!selectionMode));
 
-// Checks/unchecks every currently removable row to match the thead
-// checkbox's own new state -- mirrors `selection-remove-btn`'s own
-// terminal-status filtering, so a row that can't be removed one at a
-// time can't be mass-selected by "select all" either.
+// Checks/unchecks every currently removable, currently visible row to
+// match the thead checkbox's own new state -- mirrors
+// `selection-remove-btn`'s own terminal-status filtering, so a row that
+// can't be removed one at a time can't be mass-selected by "select all"
+// either, and a row hidden by the status filter can't be swept up by a
+// tab the user isn't even looking at.
 selectAllCheckboxEl.addEventListener("change", () => {
   const checked = selectAllCheckboxEl.checked;
   for (const els of rowsById.values()) {
+    if (!els.row.isConnected) continue;
     const item = els.currentItem;
     const removable =
       item != null && (item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES).includes(item.status);
@@ -1798,7 +1792,7 @@ function renderFromCache() {
   queueListEl.classList.toggle("hidden", isEmpty || isFilteredEmpty);
   emptyStateTitleEl.textContent = isFilteredEmpty ? "No items match this filter" : "No downloads yet";
   emptyStateSubEl.textContent = isFilteredEmpty
-    ? "Try a different status or source tab."
+    ? "Try a different status tab."
     : "Paste a link above, or hover a video in your browser once the extension is installed.";
 
   const seen = new Set();
@@ -1814,11 +1808,10 @@ function renderFromCache() {
     updateRow(els, item);
 
     if (!matchesFilters(item)) {
+      if (openUnfoldIds.has(rowId)) closeUnfold(rowId);
       if (els.row.isConnected) els.row.remove();
-      if (els.unfold.isConnected) {
-        els.unfold.remove();
-        openUnfoldIds.delete(rowId);
-      }
+      selectedIds.delete(rowId);
+      if (els.checkbox) els.checkbox.checked = false;
       continue;
     }
 
@@ -2498,7 +2491,6 @@ document.addEventListener("visibilitychange", () => {
 });
 
 buildFilterGroup(filterStatusGroupEl, STATUS_FILTER_TABS, () => statusFilter, (v) => { statusFilter = v; });
-buildFilterGroup(filterSourceGroupEl, SOURCE_FILTER_TABS, () => sourceFilter, (v) => { sourceFilter = v; });
 
 updateSortIndicators();
 refreshList();
