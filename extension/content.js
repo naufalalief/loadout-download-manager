@@ -592,22 +592,43 @@
     return playAllEl.parentElement;
   }
 
-  function ensurePlaylistButton() {
-    if (playlistHost) {
-      return;
-    }
+  // Set once the button is parented into the real header row (as opposed
+  // to the fixed-corner fallback) -- see the early-return below, which
+  // keeps retrying the real anchor on every rescan() tick until this is
+  // true, since YouTube's playlist header (Play all/Save/Share/menu) is
+  // still fetched in asynchronously well after document_idle fires, so the
+  // very first call here almost always finds nothing yet.
+  let playlistAnchored = false;
 
-    const host = document.createElement('div');
-    const anchorRow = findPlaylistActionsRow();
+  function placePlaylistHost(host, anchorRow) {
     if (anchorRow) {
+      host.style.position = '';
+      host.style.bottom = '';
+      host.style.right = '';
       host.style.display = 'inline-flex';
       host.style.verticalAlign = 'middle';
       host.style.marginLeft = '8px';
+      anchorRow.appendChild(host);
+      playlistAnchored = true;
     } else {
       host.style.position = 'fixed';
       host.style.bottom = '24px';
       host.style.right = '24px';
+      (document.documentElement || document.body).appendChild(host);
+      playlistAnchored = false;
     }
+  }
+
+  function ensurePlaylistButton() {
+    if (playlistHost) {
+      if (!playlistAnchored) {
+        const anchorRow = findPlaylistActionsRow();
+        if (anchorRow) placePlaylistHost(playlistHost, anchorRow);
+      }
+      return;
+    }
+
+    const host = document.createElement('div');
     host.style.zIndex = '2147483647';
 
     const shadow = host.attachShadow({ mode: 'closed' });
@@ -667,11 +688,7 @@
     shadow.appendChild(style);
     shadow.appendChild(button);
 
-    if (anchorRow) {
-      anchorRow.appendChild(host);
-    } else {
-      (document.documentElement || document.body).appendChild(host);
-    }
+    placePlaylistHost(host, findPlaylistActionsRow());
 
     playlistHost = host;
     playlistButton = button;
@@ -685,6 +702,7 @@
     playlistHost = null;
     playlistButton = null;
     playlistLabel = null;
+    playlistAnchored = false;
   }
 
   /**
