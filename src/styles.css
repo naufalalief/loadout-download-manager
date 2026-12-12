@@ -146,6 +146,7 @@ input, textarea { user-select: text; }
 .unfold .uf-member-btn { all: unset; font-size: 11.5px; color: var(--text-muted); cursor: pointer; flex-shrink: 0; }
 .unfold .uf-member-btn:hover { color: var(--text); }
 .unfold .uf-member-btn.danger:hover { color: var(--danger); }
+.unfold .uf-member-menu { margin: 0 4px 4px; padding-left: 16px; border-left: 2px solid var(--border); }
 
 /* Page wrappers: flex-column ancestor that .header/.body/.footer/.tbody/.tbody-empty rely on */
 #ledger-page, #settings-page, #browser-setup-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }

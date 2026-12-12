@@ -1069,7 +1069,16 @@ function makePlaylistPicker(job) {
 // time (`group_format`) and it never reaches that status, but the filter
 // below is kept anyway as a defensive guard, since an inline button here
 // has no row of its own for an `unfold` action to open.
-function makeGroupMemberRow(member) {
+// Tracks which single member row (if any) has its own right-click menu
+// open, keyed by the owning group's rowId + the member's id -- a member
+// row has no `rowsById`/`els.unfold` slot of its own (it only ever exists
+// nested inside its group's unfold), so this is tracked here instead and
+// read back by `makeGroupMemberRow` on every rebuild (including the live
+// per-tick refresh `refreshGroupUnfoldIfOpen` triggers), which is what
+// keeps the menu open across those rebuilds.
+let openMemberMenu = null;
+
+function makeGroupMemberRow(member, group) {
   const row = document.createElement("div");
   row.className = "uf-member";
 
@@ -1107,7 +1116,32 @@ function makeGroupMemberRow(member) {
     row.appendChild(btn);
   }
 
-  return row;
+  const groupRowId = rowIdFor(group);
+  const isMenuOpen = openMemberMenu?.groupRowId === groupRowId && openMemberMenu?.memberId === member.id;
+  if (isMenuOpen) row.dataset.openMember = "1";
+
+  row.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openMemberMenu = isMenuOpen ? null : { groupRowId, memberId: member.id };
+    refreshGroupUnfoldIfOpen(group);
+  });
+  row.addEventListener("dblclick", () => {
+    if (member.status !== "Completed" || !member.final_path) return;
+    invoke("open_path_in_default_app", { path: member.final_path }).catch((err) =>
+      console.error("open_path_in_default_app failed:", err),
+    );
+  });
+
+  if (!isMenuOpen) return [row];
+
+  const menu = document.createElement("div");
+  menu.className = "uf-member-menu";
+  menu.dataset.openMember = "1";
+  const content = buildUnfoldContent(member);
+  if (!content.length) return [row];
+  menu.append(...content);
+  return [row, menu];
 }
 
 // A confirmed group's unfold: each member compactly (see
@@ -1116,7 +1150,7 @@ function makeGroupMemberRow(member) {
 // every member is terminal) -- rendered the normal `.uf-opt` way via the
 // same `makeUnfoldOption` every right-click entry uses.
 function buildGroupUnfoldContent(group) {
-  const content = group.members.map(makeGroupMemberRow);
+  const content = group.members.flatMap((member) => makeGroupMemberRow(member, group));
 
   const rowId = rowIdFor(group);
   const groupActions = [];
@@ -1189,6 +1223,7 @@ function closeUnfold(rowId) {
   els.unfold.remove();
   els.row.classList.remove("open");
   openUnfoldIds.delete(rowId);
+  if (openMemberMenu?.groupRowId === rowId) openMemberMenu = null;
 }
 
 function openUnfold(rowId, contentEls) {
@@ -1222,8 +1257,22 @@ function closeUnfoldsOutside(event) {
     const els = rowsById.get(id);
     if (els && !path.includes(els.unfold) && !path.includes(els.row)) closeUnfold(id);
   }
+  closeMemberMenuOutside(path);
 }
 document.addEventListener("click", closeUnfoldsOutside);
+
+// A member's own right-click menu (see `openMemberMenu` / `makeGroupMemberRow`)
+// has no `rowsById` entry to check against, so it's closed separately: any
+// click/right-click whose path doesn't land on the open member's row or
+// its menu (both tagged `data-open-member` at render time) closes it.
+function closeMemberMenuOutside(path) {
+  if (!openMemberMenu) return;
+  if (path.some((el) => el?.dataset?.openMember === "1")) return;
+  const { groupRowId } = openMemberMenu;
+  openMemberMenu = null;
+  const group = rowsById.get(groupRowId)?.currentItem;
+  if (group) refreshGroupUnfoldIfOpen(group);
+}
 // The OS-chrome right-click menu itself is suppressed natively (main.rs,
 // via WebView2's `SetAreDefaultContextMenusEnabled(false)`) -- same as
 // devtools/page-zoom/drag-drop-navigation via tauri.conf.json's
@@ -1233,7 +1282,10 @@ document.addEventListener("click", closeUnfoldsOutside);
 // handler in createRow, which stops propagation before this ever sees it).
 document.addEventListener("contextmenu", closeUnfoldsOutside);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") for (const id of Array.from(openUnfoldIds)) closeUnfold(id);
+  if (event.key === "Escape") {
+    for (const id of Array.from(openUnfoldIds)) closeUnfold(id);
+    closeMemberMenuOutside([]);
+  }
 
   // Suppress browser-native reload and "view source", which have no
   // Tauri-level equivalent to disable them natively.
@@ -1320,9 +1372,20 @@ function updateGroupRow(els, group) {
   updateProgressCell(els, aggregate);
   updateGroupStatusCell(els, group);
   updateActions(els, group, groupStatusSummary(group).label, false);
-  if (openUnfoldIds.has(els.rowId)) {
-    els.unfold.replaceChildren(...buildGroupUnfoldContent(group));
-  }
+  refreshGroupUnfoldIfOpen(group);
+}
+
+// Rebuilds an already-open group unfold from current member state -- called
+// both on every poll tick (`updateGroupRow`, so the member list never goes
+// stale while open) and immediately when a member's own right-click menu is
+// toggled (`makeGroupMemberRow`, so that doesn't wait for the next tick).
+// A no-op if this group's unfold isn't open.
+function refreshGroupUnfoldIfOpen(group) {
+  const rowId = rowIdFor(group);
+  if (!openUnfoldIds.has(rowId)) return;
+  const els = rowsById.get(rowId);
+  if (!els) return;
+  els.unfold.replaceChildren(...buildGroupUnfoldContent(group));
 }
 
 function updateRow(els, item) {
