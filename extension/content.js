@@ -553,19 +553,24 @@
   // anchor on without hardcoding a YouTube-version-specific selector.
   const PLAY_ALL_LABELS = new Set(['play all', 'putar semua']);
 
-  /**
-   * The playlist header's row of controls (Play all, Save, Share, the
-   * "..." overflow menu): found by locating the Play-all button itself via
-   * its own label, then walking up from it to the first ancestor that also
-   * contains at least a couple of its sibling icon buttons -- rather than
-   * guessing at YouTube's internal element/class names directly, which
-   * change across redesigns. Returns null (caller falls back to a
-   * fixed-position pill) only if no Play-all button is found at all.
-   */
+  // Matches any clickable-looking element: a real button, a link, or
+  // anything YouTube marks with an ARIA button role on a custom element
+  // (ytd-button-renderer, yt-button-shape, tp-yt-paper-button, etc. all
+  // carry role="button" on themselves or an inner node) -- deliberately not
+  // an allowlist of specific tag names, which is exactly what broke the
+  // previous attempt when YouTube's actual tag didn't match any of them.
+  const CLICKABLE_SELECTOR = 'button, a, [role="button"]';
+
   function findPlaylistActionsRow() {
-    const candidates = document.querySelectorAll('button, yt-button-shape, ytd-button-renderer, tp-yt-paper-button, a');
+    // No tag restriction here at all: walk every element in the document,
+    // in document order, so the first one whose *entire* text content is
+    // exactly "Play all"/"Putar semua" is necessarily the outermost node
+    // that contains that label and nothing else (any true ancestor would
+    // also contain Save/Share/the video list and so would fail the exact
+    // match) -- whatever YouTube's actual element/tag for it turns out to
+    // be, named or not.
     let playAllEl = null;
-    for (const el of candidates) {
+    for (const el of document.body.querySelectorAll('*')) {
       const text = (el.textContent || '').trim().toLowerCase();
       if (PLAY_ALL_LABELS.has(text)) {
         playAllEl = el;
@@ -577,8 +582,8 @@
     }
 
     let ancestor = playAllEl.parentElement;
-    for (let i = 0; i < 4 && ancestor; i++) {
-      const siblingButtons = ancestor.querySelectorAll('button, yt-button-shape, ytd-button-renderer, tp-yt-paper-button');
+    for (let i = 0; i < 6 && ancestor; i++) {
+      const siblingButtons = ancestor.querySelectorAll(CLICKABLE_SELECTOR);
       if (siblingButtons.length >= 3) {
         return ancestor;
       }
