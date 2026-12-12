@@ -69,6 +69,13 @@ pub struct SettingsDto {
     /// on each poll).
     #[serde(default = "default_true")]
     pub show_notifications: bool,
+    /// The version string (no leading "v") of the most recently
+    /// dismissed "update available" banner, or `None` if the user has
+    /// never dismissed one. Compared exactly against a freshly-fetched
+    /// version, so dismissing one release's banner never suppresses a
+    /// later release's.
+    #[serde(default)]
+    pub dismissed_update_version: Option<String>,
 }
 
 // `#[serde(default)]`'s field-level form (used for `auto_retry_failed`
@@ -96,6 +103,7 @@ impl Default for SettingsDto {
             start_chime: false,
             start_at_login: true,
             show_notifications: true,
+            dismissed_update_version: None,
         }
     }
 }
@@ -159,5 +167,26 @@ impl SettingsStore {
 
         *self.current.lock().unwrap() = settings;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_old_settings_file_without_dismissed_update_version() {
+        let old_json = r#"{
+            "download_dir": "C:\\Downloads",
+            "max_concurrent": 3,
+            "default_speed_limit_bytes_per_sec": null,
+            "download_chime": true,
+            "auto_retry_failed": false,
+            "start_chime": false,
+            "start_at_login": true,
+            "show_notifications": true
+        }"#;
+        let settings: SettingsDto = serde_json::from_str(old_json).unwrap();
+        assert_eq!(settings.dismissed_update_version, None);
     }
 }
