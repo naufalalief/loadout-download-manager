@@ -547,15 +547,39 @@
     return window.location.pathname === '/playlist';
   }
 
+  /**
+   * The playlist header's row of icon actions (Save / Share / the "..."
+   * overflow menu), across the two generations of YouTube's playlist page
+   * markup this has been seen on. Returns null if neither matches -- the
+   * caller falls back to a fixed-position pill rather than never showing
+   * the button at all when YouTube's markup shifts again.
+   */
+  function findPlaylistActionsRow() {
+    for (const host of ['ytd-playlist-header-renderer', 'ytd-playlist-sidebar-primary-info-renderer']) {
+      const row = document.querySelector(`${host} #menu, ${host} ytd-menu-renderer`);
+      if (row) {
+        return row;
+      }
+    }
+    return null;
+  }
+
   function ensurePlaylistButton() {
     if (playlistHost) {
       return;
     }
 
     const host = document.createElement('div');
-    host.style.position = 'fixed';
-    host.style.bottom = '24px';
-    host.style.right = '24px';
+    const anchorRow = findPlaylistActionsRow();
+    if (anchorRow) {
+      host.style.display = 'inline-flex';
+      host.style.verticalAlign = 'middle';
+      host.style.marginLeft = '8px';
+    } else {
+      host.style.position = 'fixed';
+      host.style.bottom = '24px';
+      host.style.right = '24px';
+    }
     host.style.zIndex = '2147483647';
 
     const shadow = host.attachShadow({ mode: 'closed' });
@@ -615,7 +639,11 @@
     shadow.appendChild(style);
     shadow.appendChild(button);
 
-    (document.documentElement || document.body).appendChild(host);
+    if (anchorRow) {
+      anchorRow.appendChild(host);
+    } else {
+      (document.documentElement || document.body).appendChild(host);
+    }
 
     playlistHost = host;
     playlistButton = button;
