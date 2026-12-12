@@ -1637,7 +1637,7 @@ async function refreshList() {
     ...groups.map((group) => ({
       ...group,
       kind: "group",
-      members: extractJobs.filter((job) => job.group_id === group.id),
+      members: extractJobs.filter((job) => job.group_id === group.id).map((job) => ({ ...job, kind: "extract" })),
     })),
   ];
   items.sort(compareItems);
