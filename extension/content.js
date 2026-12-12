@@ -547,98 +547,22 @@
     return window.location.pathname === '/playlist';
   }
 
-  // "Play all", in every language this extension has actually been tested
-  // in. YouTube's internal element/class names churn across redesigns, but
-  // this button's own visible label is the one thing stable enough to
-  // anchor on without hardcoding a YouTube-version-specific selector.
-  const PLAY_ALL_LABELS = new Set(['play all', 'putar semua']);
-
-  // Matches any clickable-looking element: a real button, a link, or
-  // anything YouTube marks with an ARIA button role on a custom element
-  // (ytd-button-renderer, yt-button-shape, tp-yt-paper-button, etc. all
-  // carry role="button" on themselves or an inner node) -- deliberately not
-  // an allowlist of specific tag names, which is exactly what broke the
-  // previous attempt when YouTube's actual tag didn't match any of them.
-  const CLICKABLE_SELECTOR = 'button, a, [role="button"]';
-
-  function findPlaylistActionsRow() {
-    // No tag restriction here at all: walk every element in the document,
-    // in document order, so the first one whose *entire* text content is
-    // exactly "Play all"/"Putar semua" is necessarily the outermost node
-    // that contains that label and nothing else (any true ancestor would
-    // also contain Save/Share/the video list and so would fail the exact
-    // match) -- whatever YouTube's actual element/tag for it turns out to
-    // be, named or not.
-    // YouTube keeps a second, hidden copy of this header around for other
-    // layout breakpoints (e.g. a collapsed/compact variant toggled by CSS
-    // media query, not removed from the DOM) -- offsetParent is null for
-    // anything display:none (or a display:none ancestor), which an exact
-    // text match alone can't tell apart from the one actually on screen.
-    let playAllEl = null;
-    for (const el of document.body.querySelectorAll('*')) {
-      const text = (el.textContent || '').trim().toLowerCase();
-      if (PLAY_ALL_LABELS.has(text) && el.offsetParent !== null) {
-        playAllEl = el;
-        break;
-      }
-    }
-    if (!playAllEl) {
-      return null;
-    }
-
-    let ancestor = playAllEl.parentElement;
-    for (let i = 0; i < 6 && ancestor; i++) {
-      const siblingButtons = ancestor.querySelectorAll(CLICKABLE_SELECTOR);
-      if (siblingButtons.length >= 3) {
-        return ancestor;
-      }
-      ancestor = ancestor.parentElement;
-    }
-    return playAllEl.parentElement;
-  }
-
-  // Set once the button is parented into the real header row (as opposed
-  // to the fixed-corner fallback) -- see the early-return below, which
-  // keeps retrying the real anchor on every rescan() tick until this is
-  // true, since YouTube's playlist header (Play all/Save/Share/menu) is
-  // still fetched in asynchronously well after document_idle fires, so the
-  // very first call here almost always finds nothing yet.
-  let playlistAnchored = false;
-
-  function placePlaylistHost(host, anchorRow) {
-    if (anchorRow) {
-      host.style.position = '';
-      host.style.bottom = '';
-      host.style.right = '';
-      host.style.display = 'inline-flex';
-      host.style.verticalAlign = 'middle';
-      host.style.marginLeft = '8px';
-      anchorRow.appendChild(host);
-      // offsetParent is read fresh after insertion, not assumed from
-      // findPlaylistActionsRow()'s own visibility check on the Play-all
-      // element -- the row sharing its ancestor doesn't guarantee *this*
-      // host, now a new child of it, actually renders too (e.g. a
-      // display:contents/overflow:hidden wrapper that still lets the
-      // fallback case below do better than a silently invisible button).
-      if (host.offsetParent !== null) {
-        playlistAnchored = true;
-        return;
-      }
-      host.remove();
-    }
+  // Fixed just below YouTube's own top header/search bar -- that bar sits
+  // at a consistent height across every YouTube layout and redesign, so
+  // this placement needs no dependency on YouTube's internal (and
+  // frequently-changing) page markup. It also keeps clear of both the
+  // scrolling video list below it (never covers a thumbnail while
+  // scrolling, unlike the bottom-right corner this used to sit in) and a
+  // miniplayer (which docks bottom-right).
+  function placePlaylistHost(host) {
     host.style.position = 'fixed';
-    host.style.bottom = '24px';
+    host.style.top = '72px';
     host.style.right = '24px';
     (document.documentElement || document.body).appendChild(host);
-    playlistAnchored = false;
   }
 
   function ensurePlaylistButton() {
     if (playlistHost) {
-      if (!playlistAnchored) {
-        const anchorRow = findPlaylistActionsRow();
-        if (anchorRow) placePlaylistHost(playlistHost, anchorRow);
-      }
       return;
     }
 
@@ -702,7 +626,7 @@
     shadow.appendChild(style);
     shadow.appendChild(button);
 
-    placePlaylistHost(host, findPlaylistActionsRow());
+    placePlaylistHost(host);
 
     playlistHost = host;
     playlistButton = button;
@@ -716,7 +640,6 @@
     playlistHost = null;
     playlistButton = null;
     playlistLabel = null;
-    playlistAnchored = false;
   }
 
   /**
