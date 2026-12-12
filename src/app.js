@@ -25,6 +25,11 @@ const addFormEl = document.getElementById("add-form");
 const addUrlEl = document.getElementById("add-url");
 const addErrorEl = document.getElementById("add-error");
 
+const filterStatusGroupEl = document.getElementById("filter-status");
+const filterSourceGroupEl = document.getElementById("filter-source");
+const emptyStateTitleEl = document.getElementById("empty-state-title");
+const emptyStateSubEl = document.getElementById("empty-state-sub");
+
 const theadEl = document.getElementById("thead");
 const selectAllCheckboxEl = document.getElementById("select-all-checkbox");
 const sortHeaderNameEl = document.getElementById("sort-name");
@@ -230,6 +235,70 @@ const EXTRACT_TERMINAL_STATUSES = ["Completed", "Failed", "Canceled"];
 // match exactly) that mean no further transfer will ever happen for this
 // row.
 const TERMINAL_STATUSES = ["Completed", "Failed", "Canceled"];
+
+// The queue list's two independent, AND-combined filter tab rows (see
+// buildFilterGroup/statusBucketFor/sourceBucketFor/matchesFilters below).
+// Both default to "All" and are never persisted across restarts.
+const STATUS_FILTER_TABS = ["All", "Downloading", "Completed", "Failed"];
+const SOURCE_FILTER_TABS = ["All", "Video", "Playlist", "Direct"];
+let statusFilter = "All";
+let sourceFilter = "All";
+
+// A item's status bucket for the status filter tabs -- `null` for
+// `Canceled` (and anything else not covered), so a Canceled row matches
+// only the "All" tab, never "Downloading"/"Completed"/"Failed". A group's
+// bucket reuses `groupStatusSummary`'s own rule (defined further down)
+// rather than reinventing it, so this never drifts from what the group's
+// own status cell already shows.
+function statusBucketFor(item) {
+  if (item.kind === "group") {
+    const summary = groupStatusSummary(item);
+    if (summary.label === "Downloading") return "Downloading";
+    return summary.isError ? "Failed" : "Completed";
+  }
+  const terminal = item.kind === "extract" ? EXTRACT_TERMINAL_STATUSES : TERMINAL_STATUSES;
+  if (!terminal.includes(item.status)) return "Downloading";
+  if (item.status === "Completed") return "Completed";
+  if (item.status === "Failed") return "Failed";
+  return null; // Canceled
+}
+
+// A item's source bucket for the source filter tabs.
+function sourceBucketFor(item) {
+  if (item.kind === "group") return "Playlist";
+  if (item.kind === "extract") return "Video";
+  return "Direct";
+}
+
+function matchesFilters(item) {
+  return (
+    (statusFilter === "All" || statusBucketFor(item) === statusFilter) &&
+    (sourceFilter === "All" || sourceBucketFor(item) === sourceFilter)
+  );
+}
+
+// Populates a .filtergroup with one .filtertab button per label, wiring
+// each click to update the filter variable (via setCurrent), refresh
+// every button's .active class, and re-render from the already-cached
+// backend lists (no need to re-fetch just to change what's visible).
+function buildFilterGroup(containerEl, tabs, getCurrent, setCurrent) {
+  const buttons = tabs.map((label) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "filtertab";
+    btn.textContent = label;
+    btn.classList.toggle("active", label === getCurrent());
+    btn.addEventListener("click", () => {
+      setCurrent(label);
+      for (const sibling of containerEl.children) {
+        sibling.classList.toggle("active", sibling.textContent === label);
+      }
+      renderFromCache();
+    });
+    return btn;
+  });
+  containerEl.append(...buttons);
+}
 
 // Parses a speed-limit input's value into what the backend expects:
 // `null` for "no limit" (empty, 0, or anything non-numeric), else a
@@ -1666,41 +1735,44 @@ function updateSortIndicators() {
 let initialLoadDone = false;
 
 async function refreshList() {
-  let downloads = lastDownloads;
   try {
-    downloads = (await invoke("list_downloads")) || [];
-    lastDownloads = downloads;
+    lastDownloads = (await invoke("list_downloads")) || [];
   } catch (err) {
     console.error("Failed to list downloads:", err);
   }
 
-  let extractJobs = lastExtractJobs;
   try {
-    extractJobs = (await invoke("list_extract_jobs")) || [];
-    lastExtractJobs = extractJobs;
+    lastExtractJobs = (await invoke("list_extract_jobs")) || [];
   } catch (err) {
     console.error("Failed to list extract jobs:", err);
   }
 
-  let groups = lastGroups;
   try {
-    groups = (await invoke("list_playlist_groups")) || [];
-    lastGroups = groups;
+    lastGroups = (await invoke("list_playlist_groups")) || [];
   } catch (err) {
     console.error("Failed to list playlist groups:", err);
   }
 
+  renderFromCache();
+}
+
+// Everything that merges the three already-fetched backend lists into
+// `items` and renders them, split out of `refreshList` so a filter-tab
+// click (which only changes which already-fetched rows are visible, never
+// needing a fresh backend round trip) can call straight into this instead
+// of re-polling.
+function renderFromCache() {
   // A confirmed group's own members never appear as their own top-level
   // row -- only inside the group's row (see `updateGroupRow`) and its
   // unfold (`buildGroupUnfoldContent`) -- so they're excluded here by their
   // `group_id` rather than merged in flat alongside ordinary extract jobs.
   const items = [
-    ...downloads.map((download) => ({ ...download, kind: "http" })),
-    ...extractJobs.filter((job) => !job.group_id).map((job) => ({ ...job, kind: "extract" })),
-    ...groups.map((group) => ({
+    ...lastDownloads.map((download) => ({ ...download, kind: "http" })),
+    ...lastExtractJobs.filter((job) => !job.group_id).map((job) => ({ ...job, kind: "extract" })),
+    ...lastGroups.map((group) => ({
       ...group,
       kind: "group",
-      members: extractJobs.filter((job) => job.group_id === group.id).map((job) => ({ ...job, kind: "extract" })),
+      members: lastExtractJobs.filter((job) => job.group_id === group.id).map((job) => ({ ...job, kind: "extract" })),
     })),
   ];
   items.sort(compareItems);
@@ -1709,7 +1781,9 @@ async function refreshList() {
   // keep firing even while the window is hidden in the tray -- downloads
   // keep progressing in the backend regardless of whether anyone's
   // watching. Only the DOM work below (the expensive part the idle-polling
-  // perf fix targets) is worth skipping while hidden.
+  // perf fix targets) is worth skipping while hidden. Both run over the
+  // full, unfiltered list -- the status/source filter tabs only ever gate
+  // what gets positioned into #queue-list below, never these.
   for (const item of items) {
     handleStatusTransition(rowIdFor(item), item);
   }
@@ -1718,8 +1792,14 @@ async function refreshList() {
   if (document.hidden) return;
 
   const isEmpty = items.length === 0;
-  emptyStateEl.classList.toggle("hidden", !isEmpty);
-  queueListEl.classList.toggle("hidden", isEmpty);
+  const visibleCount = items.filter(matchesFilters).length;
+  const isFilteredEmpty = !isEmpty && visibleCount === 0;
+  emptyStateEl.classList.toggle("hidden", !(isEmpty || isFilteredEmpty));
+  queueListEl.classList.toggle("hidden", isEmpty || isFilteredEmpty);
+  emptyStateTitleEl.textContent = isFilteredEmpty ? "No items match this filter" : "No downloads yet";
+  emptyStateSubEl.textContent = isFilteredEmpty
+    ? "Try a different status or source tab."
+    : "Paste a link above, or hover a video in your browser once the extension is installed.";
 
   const seen = new Set();
   let previous = null;
@@ -1732,6 +1812,15 @@ async function refreshList() {
       rowsById.set(rowId, els);
     }
     updateRow(els, item);
+
+    if (!matchesFilters(item)) {
+      if (els.row.isConnected) els.row.remove();
+      if (els.unfold.isConnected) {
+        els.unfold.remove();
+        openUnfoldIds.delete(rowId);
+      }
+      continue;
+    }
 
     // Keep DOM order matching the backend's order, moving a row only if
     // it's actually out of place (moving detaches it, which would also
@@ -2407,6 +2496,9 @@ renderIconInto(emptyStateIconEl, appIcon);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refreshList();
 });
+
+buildFilterGroup(filterStatusGroupEl, STATUS_FILTER_TABS, () => statusFilter, (v) => { statusFilter = v; });
+buildFilterGroup(filterSourceGroupEl, SOURCE_FILTER_TABS, () => sourceFilter, (v) => { sourceFilter = v; });
 
 updateSortIndicators();
 refreshList();
