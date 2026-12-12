@@ -29,6 +29,10 @@
 
         <p id="add-error" class="error hidden"></p>
 
+        <div class="filterbar" id="filterbar">
+          <div class="filtergroup" id="filter-status" data-filter="status"></div>
+        </div>
+
         <div class="thead" id="thead">
           <span class="c-select"><input type="checkbox" id="select-all-checkbox" title="Select all" /></span>
           <span class="c-name sortable" id="sort-name">Name<span class="sort-arrow" id="sort-arrow-name"></span></span>
@@ -41,8 +45,8 @@
         <div id="empty-state" class="tbody-empty hidden">
           <div class="emptymsg">
             <svg id="empty-state-icon" width="46" height="46" viewBox="0 0 24 24"></svg>
-            <div class="h">No downloads yet</div>
-            <div class="sub">Paste a link above, or hover a video in your browser once the extension is installed.</div>
+            <div class="h" id="empty-state-title">No downloads yet</div>
+            <div class="sub" id="empty-state-sub">Paste a link above, or hover a video in your browser once the extension is installed.</div>
           </div>
         </div>
 
