@@ -57,6 +57,11 @@ const pairedProfilesEmptyEl = document.getElementById("paired-profiles-empty");
 const pairedProfilesDotEl = document.getElementById("paired-profiles-dot");
 const pairedProfilesCountEl = document.getElementById("paired-profiles-count");
 
+const updateBannerEl = document.getElementById("update-banner");
+const updateBannerTextEl = document.getElementById("update-banner-text");
+const updateBannerViewEl = document.getElementById("update-banner-view");
+const updateBannerDismissEl = document.getElementById("update-banner-dismiss");
+
 const browserSetupBtn = document.getElementById("browser-setup-btn");
 const browserSetupErrorEl = document.getElementById("browser-setup-error");
 const setupOpenPageBtn = document.getElementById("setup-open-page-btn");
@@ -1926,8 +1931,39 @@ let currentSettings = {
 invoke("get_settings")
   .then((settings) => {
     currentSettings = settings;
+    checkForUpdate();
   })
   .catch((err) => console.error("Failed to load settings:", err));
+
+// Silently checks once, at startup, whether a newer release exists, and
+// shows a dismissible banner naming it if so. Never shows an error --
+// `check_for_update` itself already collapses every failure (offline,
+// GitHub unreachable, malformed response) into a plain `null`, so a
+// user who's offline sees nothing different from one who's up to date.
+// Run only after `currentSettings` resolves above, so the dismissed-
+// version comparison below reads the real persisted value, not this
+// module's pre-fetch placeholder.
+async function checkForUpdate() {
+  let info;
+  try {
+    info = await invoke("check_for_update");
+  } catch (err) {
+    console.error("check_for_update failed:", err);
+    return;
+  }
+  if (!info || info.version === currentSettings.dismissed_update_version) return;
+
+  updateBannerTextEl.textContent = `Update available: v${info.version}`;
+  updateBannerEl.classList.remove("hidden");
+
+  updateBannerViewEl.onclick = () => {
+    invoke("open_url", { url: info.url }).catch((err) => console.error("open_url failed:", err));
+  };
+  updateBannerDismissEl.onclick = () => {
+    updateBannerEl.classList.add("hidden");
+    saveSettings({ dismissed_update_version: info.version });
+  };
+}
 
 // How many times `handleStatusTransition` has auto-retried a row since its
 // last non-Failed status, keyed by `rowIdFor`'s id. Capped so a download/

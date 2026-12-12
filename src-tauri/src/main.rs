@@ -233,6 +233,8 @@ fn main() {
             commands::check_ytdlp_update,
             commands::record_download_history,
             commands::check_download_history,
+            commands::check_for_update,
+            commands::open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
