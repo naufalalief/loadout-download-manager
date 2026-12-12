@@ -15,6 +15,7 @@ use loadout::extract::jobs::{ExtractJobInfo, ExtractJobManager, PlaylistGroupInf
 use loadout::history::DownloadHistory;
 use loadout::server::{PAIRING_MODE_DURATION, PairedProfileInfo, PairingState};
 use reqwest::header::{CONTENT_TYPE, RANGE, USER_AGENT};
+use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -526,4 +527,207 @@ pub fn check_download_history(url: String, history: State<Arc<DownloadHistory>>)
         .lookup(&url)
         .filter(loadout::history::still_exists)
         .map(|entry| entry.dest_path)
+}
+
+/// GitHub's API returns 403 on any request without a `User-Agent`
+/// header -- same constraint `BinaryManager`'s own GitHub calls have
+/// (`src-tauri/src/extract/binaries.rs`), just a separate constant since
+/// this is a different client for a different purpose.
+const UPDATE_CHECK_USER_AGENT: &str = "loadout-update-checker";
+
+const GITHUB_API_BASE: &str = "https://api.github.com";
+
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// What a newer release's banner needs: the bare version string (no
+/// leading "v") and the release's own GitHub page to link to.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub url: String,
+}
+
+/// The subset of GitHub's release JSON this feature actually reads.
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    html_url: String,
+}
+
+/// Core of `check_for_update`, parameterized by `api_base` so tests can
+/// point it at a stubbed server instead of the real GitHub API (same
+/// pattern as `BinaryManager::new_with_endpoints`). Never returns an
+/// error -- any failure (network, non-success status, malformed JSON,
+/// unparseable version) collapses to `None`.
+async fn check_for_update_against(client: &reqwest::Client, api_base: &str, current_version: &str) -> Option<UpdateInfo> {
+    let url = format!("{api_base}/repos/naufalalief/loadout-download-manager/releases/latest");
+    let response = client
+        .get(&url)
+        .header(USER_AGENT, UPDATE_CHECK_USER_AGENT)
+        .timeout(UPDATE_CHECK_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    let body = response.text().await.ok()?;
+    let release: GhRelease = serde_json::from_str(&body).ok()?;
+    let candidate = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
+    if is_newer(candidate, current_version) {
+        Some(UpdateInfo {
+            version: candidate.to_string(),
+            url: release.html_url,
+        })
+    } else {
+        None
+    }
+}
+
+/// Silently checks whether a newer release than this build exists on
+/// GitHub, for the frontend's startup "update available" banner. Never
+/// errors; `None` covers both "already up to date" and "couldn't check".
+#[tauri::command]
+pub async fn check_for_update() -> Option<UpdateInfo> {
+    let client = reqwest::Client::new();
+    check_for_update_against(&client, GITHUB_API_BASE, env!("CARGO_PKG_VERSION")).await
+}
+
+/// Opens `url` in the system's default browser -- backs the update
+/// banner's "View release" button. Distinct from
+/// `open_path_in_default_app`, which calls `Opener::open_path` (for
+/// filesystem paths, not URLs).
+#[tauri::command]
+pub fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Parses a semver-ish tag/version string (an optional leading `v`,
+/// then exactly three dot-separated numeric components) into a
+/// comparable tuple. Anything else -- too few/many components, a
+/// non-numeric component, trailing pre-release/build metadata -- returns
+/// `None` rather than guessing.
+fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let mut parts = s.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Whether `candidate` (as fetched from GitHub, e.g. `"v1.3.0"`) is a
+/// strictly newer version than `current` (this build's own
+/// `CARGO_PKG_VERSION`, no leading `v`). An unparseable `candidate` is
+/// never treated as newer -- see this task's Review Focus on unexpected
+/// tag formats.
+fn is_newer(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(candidate), Some(current)) => candidate > current,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod update_check_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn check_for_update_returns_info_when_newer_release_exists() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/naufalalief/loadout-download-manager/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/naufalalief/loadout-download-manager/releases/tag/v9.9.9"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let result = check_for_update_against(&client, &server.uri(), "1.2.0").await;
+
+        assert_eq!(
+            result,
+            Some(UpdateInfo {
+                version: "9.9.9".to_string(),
+                url: "https://github.com/naufalalief/loadout-download-manager/releases/tag/v9.9.9".to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn check_for_update_returns_none_when_already_up_to_date() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/naufalalief/loadout-download-manager/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v1.2.0",
+                "html_url": "https://example.invalid/whatever"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let result = check_for_update_against(&client, &server.uri(), "1.2.0").await;
+
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn check_for_update_returns_none_on_server_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/naufalalief/loadout-download-manager/releases/latest"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let result = check_for_update_against(&client, &server.uri(), "1.2.0").await;
+
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn check_for_update_returns_none_on_malformed_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/naufalalief/loadout-download-manager/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let result = check_for_update_against(&client, &server.uri(), "1.2.0").await;
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn is_newer_true_for_higher_patch() {
+        assert!(is_newer("1.2.1", "1.2.0"));
+    }
+
+    #[test]
+    fn is_newer_false_for_equal_version() {
+        assert!(!is_newer("1.2.0", "1.2.0"));
+    }
+
+    #[test]
+    fn is_newer_false_for_lower_version() {
+        assert!(!is_newer("1.1.9", "1.2.0"));
+    }
+
+    #[test]
+    fn is_newer_strips_leading_v_on_candidate() {
+        assert!(is_newer("v1.3.0", "1.2.0"));
+    }
+
+    #[test]
+    fn is_newer_false_for_unparseable_candidate() {
+        assert!(!is_newer("nightly", "1.2.0"));
+    }
 }
