@@ -569,10 +569,15 @@
     // also contain Save/Share/the video list and so would fail the exact
     // match) -- whatever YouTube's actual element/tag for it turns out to
     // be, named or not.
+    // YouTube keeps a second, hidden copy of this header around for other
+    // layout breakpoints (e.g. a collapsed/compact variant toggled by CSS
+    // media query, not removed from the DOM) -- offsetParent is null for
+    // anything display:none (or a display:none ancestor), which an exact
+    // text match alone can't tell apart from the one actually on screen.
     let playAllEl = null;
     for (const el of document.body.querySelectorAll('*')) {
       const text = (el.textContent || '').trim().toLowerCase();
-      if (PLAY_ALL_LABELS.has(text)) {
+      if (PLAY_ALL_LABELS.has(text) && el.offsetParent !== null) {
         playAllEl = el;
         break;
       }
@@ -609,14 +614,23 @@
       host.style.verticalAlign = 'middle';
       host.style.marginLeft = '8px';
       anchorRow.appendChild(host);
-      playlistAnchored = true;
-    } else {
-      host.style.position = 'fixed';
-      host.style.bottom = '24px';
-      host.style.right = '24px';
-      (document.documentElement || document.body).appendChild(host);
-      playlistAnchored = false;
+      // offsetParent is read fresh after insertion, not assumed from
+      // findPlaylistActionsRow()'s own visibility check on the Play-all
+      // element -- the row sharing its ancestor doesn't guarantee *this*
+      // host, now a new child of it, actually renders too (e.g. a
+      // display:contents/overflow:hidden wrapper that still lets the
+      // fallback case below do better than a silently invisible button).
+      if (host.offsetParent !== null) {
+        playlistAnchored = true;
+        return;
+      }
+      host.remove();
     }
+    host.style.position = 'fixed';
+    host.style.bottom = '24px';
+    host.style.right = '24px';
+    (document.documentElement || document.body).appendChild(host);
+    playlistAnchored = false;
   }
 
   function ensurePlaylistButton() {
