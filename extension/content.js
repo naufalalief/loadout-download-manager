@@ -547,21 +547,16 @@
     return window.location.pathname === '/playlist';
   }
 
-  // Fixed just below YouTube's own top header/search bar -- that bar sits
-  // at a consistent height across every YouTube layout and redesign, so
-  // this placement needs no dependency on YouTube's internal (and
-  // frequently-changing, and from here unverifiable) page markup. Several
-  // attempts at reading/anchoring to the real Play-all button's position
-  // instead (see git history) each landed somewhere different and wrong
-  // (a hidden duplicate header, a thumbnail play overlay, ...) with no way
-  // to confirm the real DOM from here -- this is the one placement that's
-  // held up through every one of those, so it stays.
+  // Fixed bottom-right corner -- the original placement. Every attempt at
+  // moving this (under the header bar, anchored to the real Play-all
+  // button) either didn't help or made things worse, with no way to
+  // verify any of them against the real rendered page from here.
   function positionPlaylistHost(host) {
     host.style.position = 'fixed';
-    host.style.top = '72px';
+    host.style.bottom = '24px';
     host.style.right = '24px';
     host.style.left = '';
-    host.style.bottom = '';
+    host.style.top = '';
   }
 
   function ensurePlaylistButton() {
